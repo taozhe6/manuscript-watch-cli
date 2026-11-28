@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 from manuscript_watch_cli.cli import main
-from manuscript_watch_cli.ledger import record_snapshot
+from manuscript_watch_cli.ledger import existing_letter_keys_for_snapshot, list_latest_records, record_snapshot
 from manuscript_watch_cli.models import ConfigError, ExitCode, ManuscriptSnapshot, TargetAccount, _normalize_journal_slug
 from manuscript_watch_cli.providers import register_provider
 from manuscript_watch_cli.providers.editorial_manager import (
@@ -215,7 +215,6 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                     )
                 ]
 
-                # First check with --exit-code-on-change should return 2 (CHANGED)
                 code, out, _ = self.run_cli(
                     [
                         "-q",
@@ -233,7 +232,6 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                 rows = json.loads(out)
                 self.assertEqual(rows[0]["change"], "created")
 
-                # Second identical check should return 0 (OK) and empty when --changed-only
                 code, out, _ = self.run_cli(
                     [
                         "-q",
@@ -251,7 +249,6 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                 self.assertEqual(code, int(ExitCode.OK))
                 self.assertEqual(json.loads(out), [])
 
-                # Offline status & history
                 code, out, _ = self.run_cli(
                     [
                         "status",
@@ -282,7 +279,6 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                 self.assertEqual(code, int(ExitCode.OK))
                 self.assertIn("DEMO-26-001\tWith Editor", out)
 
-                # Doctor detects healthy 0600 config, and flags 0644 config
                 code, out, _ = self.run_cli(
                     [
                         "doctor",
@@ -313,6 +309,71 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                 self.assertFalse(json.loads(out)["healthy"])
             finally:
                 os.environ.pop("TEST_MWATCH_SECRET", None)
+
+    def test_multi_round_letters_archive_and_deduplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            s1 = ManuscriptSnapshot(
+                provider="ejournalpress",
+                journal="ejp-demo",
+                journal_name="Demo EJP",
+                username="alice",
+                category="Live Manuscripts",
+                manuscript_number="DEMO-26-010R1",
+                title="Longitudinal Study",
+                initial_date_submitted="2026-03-01",
+                status_date="2026-04-01",
+                status="Under Review",
+                letters=({
+                    "key": "ejp:j_id=9&ms_id=10&ms_rev_no=0",
+                    "label": "Prior Round",
+                    "date": "2026-03-20",
+                    "subject": "Round 0 Notice",
+                    "body": "Round 0 correspondence text.",
+                },),
+            )
+            tr1 = record_snapshot(data_dir, s1, now=datetime(2026, 4, 1, 9, 0, 0))
+            self.assertEqual(tr1.change, "created")
+            self.assertEqual(len(tr1.new_letters), 1)
+            self.assertTrue(Path(tr1.letters_path).exists())
+            self.assertEqual(
+                existing_letter_keys_for_snapshot(data_dir, "alice", "ejp-demo", s1.stable_id),
+                {"ejp:j_id=9&ms_id=10&ms_rev_no=0"},
+            )
+
+            s2 = ManuscriptSnapshot(
+                provider="ejournalpress",
+                journal="ejp-demo",
+                journal_name="Demo EJP",
+                username="alice",
+                category="Post Decision Manuscripts",
+                manuscript_number="DEMO-26-010R1",
+                title="Longitudinal Study",
+                initial_date_submitted="2026-03-01",
+                status_date="2026-04-15",
+                status="Decision Sent",
+                letters=(
+                    {
+                        "key": "ejp:j_id=9&ms_id=10&ms_rev_no=1",
+                        "label": "Current Round",
+                        "date": "2026-04-15",
+                        "subject": "Round 1 Notice",
+                        "body": "Round 1 correspondence text.",
+                    },
+                    {
+                        "key": "ejp:j_id=9&ms_id=10&ms_rev_no=0",
+                        "label": "Prior Round",
+                        "date": "2026-03-20",
+                        "subject": "Round 0 Notice",
+                        "body": "Round 0 correspondence text.",
+                    },
+                ),
+            )
+            tr2 = record_snapshot(data_dir, s2, now=datetime(2026, 4, 15, 10, 0, 0))
+            self.assertEqual(tr2.change, "updated")
+            self.assertEqual(len(tr2.new_letters), 1)
+            latest = list_latest_records(data_dir)
+            self.assertEqual(latest[0]["letters_count"], 2)
 
 
 if __name__ == "__main__":

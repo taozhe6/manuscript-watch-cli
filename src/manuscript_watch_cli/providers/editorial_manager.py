@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
 import re
 import time
 from typing import Any
@@ -10,6 +12,8 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 from bs4 import BeautifulSoup
 import requests
 
+from manuscript_watch_cli import correspondence
+from manuscript_watch_cli.ledger import existing_letter_keys_for_snapshot
 from manuscript_watch_cli.models import (
     AuthenticationError,
     ManuscriptSnapshot,
@@ -103,12 +107,12 @@ def parse_author_menu(html: str, journal_base_url: str) -> list[dict[str, Any]]:
     return categories
 
 
-def parse_submission_table(
+def _parse_submission_rows(
     html: str,
     *,
     account: TargetAccount,
     category_label: str,
-) -> list[ManuscriptSnapshot]:
+) -> list[tuple[ManuscriptSnapshot, list[dict[str, str]]]]:
     soup = BeautifulSoup(html, "lxml")
     if _is_login_screen(soup):
         raise AuthenticationError("Session expired while reading submission table.")
@@ -123,7 +127,7 @@ def parse_submission_table(
         return []
 
     headers = [th.get_text(" ", strip=True) for th in thead.find_all("th")]
-    snapshots: list[ManuscriptSnapshot] = []
+    rows_out: list[tuple[ManuscriptSnapshot, list[dict[str, str]]]] = []
 
     for row in tbody.find_all("tr"):
         cells = [child for child in row.children if getattr(child, "name", None) == "td"]
@@ -177,24 +181,38 @@ def parse_submission_table(
             col_map, ["submissionbegan", "initialdate", "datesubmitted"]
         )
 
-        snapshots.append(
-            ManuscriptSnapshot(
-                provider="editorial_manager",
-                journal=account.journal_slug,
-                journal_name=account.name,
-                username=account.username,
-                category=category_label,
-                manuscript_number=ms_number,
-                title=title,
-                initial_date_submitted=initial_submitted,
-                status_date=status_date,
-                status=status,
-                docid=docid,
-                guid=extracted_guid,
-            )
+        snap = ManuscriptSnapshot(
+            provider="editorial_manager",
+            journal=account.journal_slug,
+            journal_name=account.name,
+            username=account.username,
+            category=category_label,
+            manuscript_number=ms_number,
+            title=title,
+            initial_date_submitted=initial_submitted,
+            status_date=status_date,
+            status=status,
+            docid=docid,
+            guid=extracted_guid,
         )
+        letter_links = correspondence.extract_em_letter_links(cells[0])
+        rows_out.append((snap, letter_links))
 
-    return snapshots
+    return rows_out
+
+
+def parse_submission_table(
+    html: str,
+    *,
+    account: TargetAccount,
+    category_label: str,
+) -> list[ManuscriptSnapshot]:
+    return [
+        snap
+        for snap, _ in _parse_submission_rows(
+            html, account=account, category_label=category_label
+        )
+    ]
 
 
 class EditorialManagerProvider:
@@ -278,10 +296,16 @@ class EditorialManagerProvider:
         self._open_session(account, timeout=timeout, retries=2, retry_delay=2.0)
 
     def fetch_submissions(
-        self, account: TargetAccount, *, timeout: int = 20
+        self,
+        account: TargetAccount,
+        *,
+        timeout: int = 20,
+        data_dir: Path | None = None,
+        manuscript_filter: str = "",
     ) -> list[ManuscriptSnapshot]:
         session, base_url = self._open_session(account, timeout=timeout)
         menu_url = urljoin(base_url, "AuthorMainMenu.aspx")
+        ms_norm = manuscript_filter.strip().casefold()
         try:
             menu_resp = session.get(
                 menu_url,
@@ -305,9 +329,33 @@ class EditorialManagerProvider:
                         timeout=timeout,
                     )
                     resp.raise_for_status()
-                all_items.extend(
-                    parse_submission_table(resp.text, account=account, category_label=cat["label"])
+                rows = _parse_submission_rows(
+                    resp.text, account=account, category_label=cat["label"]
                 )
+                for snap, letter_links in rows:
+                    if letter_links and (
+                        not ms_norm
+                        or ms_norm in snap.manuscript_number.casefold()
+                        or ms_norm in snap.title.casefold()
+                    ):
+                        skip_keys = existing_letter_keys_for_snapshot(
+                            data_dir,
+                            account.username,
+                            account.journal_slug,
+                            snap.stable_id,
+                        )
+                        fetched = correspondence.fetch_em_letters_http(
+                            session,
+                            base_url,
+                            resp.url,
+                            letter_links,
+                            skip_keys,
+                            headers=DEFAULT_HEADERS,
+                            timeout=timeout,
+                        )
+                        if fetched:
+                            snap = replace(snap, letters=tuple(fetched))
+                    all_items.append(snap)
             return all_items
         except requests.RequestException as exc:
             raise ProviderFetchError(

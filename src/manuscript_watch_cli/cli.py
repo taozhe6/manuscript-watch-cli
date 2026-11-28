@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import inspect
 import json
 import os
 from pathlib import Path
@@ -239,7 +240,16 @@ def cmd_check(args: argparse.Namespace) -> int:
         provider = get_provider(acc.provider)
         _log(f"Checking {acc.name} ({acc.journal_slug}) as {acc.username} ...", quiet=args.quiet)
         try:
-            snapshots = provider.fetch_submissions(acc, timeout=args.timeout)
+            sig = inspect.signature(provider.fetch_submissions)
+            if "data_dir" in sig.parameters:
+                snapshots = provider.fetch_submissions(
+                    acc,
+                    timeout=args.timeout,
+                    data_dir=data_dir,
+                    manuscript_filter=ms_filter,
+                )
+            else:
+                snapshots = provider.fetch_submissions(acc, timeout=args.timeout)
         except MWatchError as exc:
             _log(f"error: {exc}", quiet=False)
             if int(exc.exit_code) > int(worst_code):

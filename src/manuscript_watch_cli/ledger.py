@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from manuscript_watch_cli import correspondence
 from manuscript_watch_cli.models import (
     ManuscriptSnapshot,
     TransitionResult,
@@ -61,6 +62,50 @@ def _missing_stage_tail(
     return stage_list
 
 
+def existing_letter_keys_for_snapshot(
+    data_dir: Path | None, username: str, journal: str, stable_id: str
+) -> set[str]:
+    if data_dir is None or not data_dir.exists():
+        return set()
+    journal_dir = data_dir / sanitize_token(username, 60) / sanitize_token(journal, 40)
+    if not journal_dir.exists():
+        return set()
+    prefix = f"{stable_id}_"
+    for child in journal_dir.iterdir():
+        if child.is_dir() and child.name.startswith(prefix):
+            letters_file = child / "letters.md"
+            if letters_file.exists():
+                return correspondence.saved_letter_keys(
+                    correspondence.load_saved_letters(letters_file)
+                )
+    return set()
+
+
+def _persist_snapshot_letters(
+    active_dir: Path, snapshot: ManuscriptSnapshot, *, dry_run: bool
+) -> tuple[str, tuple[dict[str, Any], ...]]:
+    letters_file = active_dir / "letters.md"
+    existing_letters = correspondence.load_saved_letters(letters_file)
+    merged_letters, new_letters = correspondence.merge_letters(
+        existing_letters, list(snapshot.letters)
+    )
+    if not dry_run and merged_letters and (new_letters or merged_letters != existing_letters):
+        active_dir.mkdir(parents=True, exist_ok=True)
+        markdown = correspondence.render_letters_markdown(
+            snapshot.journal_name,
+            snapshot.manuscript_number,
+            snapshot.title,
+            merged_letters,
+        )
+        correspondence.write_letters_markdown(letters_file, markdown)
+    resolved_path = (
+        str(letters_file)
+        if letters_file.exists() or (not dry_run and bool(merged_letters))
+        else ""
+    )
+    return resolved_path, tuple(new_letters)
+
+
 def record_snapshot(
     data_dir: Path,
     snapshot: ManuscriptSnapshot,
@@ -106,6 +151,9 @@ def record_snapshot(
         if not dry_run:
             active_dir.mkdir(parents=True, exist_ok=True)
             _write_csv(csv_path, seed_rows)
+        letters_path, new_letters = _persist_snapshot_letters(
+            active_dir, snapshot, dry_run=dry_run
+        )
         return TransitionResult(
             change="created",
             snapshot=snapshot,
@@ -113,6 +161,8 @@ def record_snapshot(
             previous_status_date="",
             checked_at=checked_at,
             history_path=str(csv_path),
+            letters_path=letters_path,
+            new_letters=new_letters,
         )
 
     last = existing[-1]
@@ -122,6 +172,9 @@ def record_snapshot(
     if snapshot.stage_history:
         missing = _missing_stage_tail(existing, snapshot.stage_history)
         if not missing:
+            letters_path, new_letters = _persist_snapshot_letters(
+                active_dir, snapshot, dry_run=dry_run
+            )
             return TransitionResult(
                 change="unchanged",
                 snapshot=snapshot,
@@ -129,11 +182,16 @@ def record_snapshot(
                 previous_status_date=prev_date,
                 checked_at=checked_at,
                 history_path=str(csv_path),
+                letters_path=letters_path,
+                new_letters=new_letters,
             )
         if not dry_run:
             active_dir.mkdir(parents=True, exist_ok=True)
             existing.extend(_make_row(checked_at, snapshot, st, dt) for st, dt in missing)
             _write_csv(csv_path, existing)
+        letters_path, new_letters = _persist_snapshot_letters(
+            active_dir, snapshot, dry_run=dry_run
+        )
         return TransitionResult(
             change="updated",
             snapshot=snapshot,
@@ -141,9 +199,14 @@ def record_snapshot(
             previous_status_date=prev_date,
             checked_at=checked_at,
             history_path=str(csv_path),
+            letters_path=letters_path,
+            new_letters=new_letters,
         )
 
     if prev_status == snapshot.status and prev_date == snapshot.status_date:
+        letters_path, new_letters = _persist_snapshot_letters(
+            active_dir, snapshot, dry_run=dry_run
+        )
         return TransitionResult(
             change="unchanged",
             snapshot=snapshot,
@@ -151,12 +214,17 @@ def record_snapshot(
             previous_status_date=prev_date,
             checked_at=checked_at,
             history_path=str(csv_path),
+            letters_path=letters_path,
+            new_letters=new_letters,
         )
 
     if not dry_run:
         active_dir.mkdir(parents=True, exist_ok=True)
         existing.append(_make_row(checked_at, snapshot, snapshot.status, snapshot.status_date))
         _write_csv(csv_path, existing)
+    letters_path, new_letters = _persist_snapshot_letters(
+        active_dir, snapshot, dry_run=dry_run
+    )
 
     return TransitionResult(
         change="updated",
@@ -165,6 +233,8 @@ def record_snapshot(
         previous_status_date=prev_date,
         checked_at=checked_at,
         history_path=str(csv_path),
+        letters_path=letters_path,
+        new_letters=new_letters,
     )
 
 
@@ -207,6 +277,11 @@ def list_latest_records(
         if m_norm and m_norm not in ms_num.casefold() and m_norm not in title.casefold():
             continue
 
+        letters_file = csv_file.parent / "letters.md"
+        saved_letters = (
+            correspondence.load_saved_letters(letters_file) if letters_file.exists() else []
+        )
+
         summaries.append({
             "journal": journal,
             "journal_name": last.get("JournalName", "") or journal,
@@ -219,6 +294,8 @@ def list_latest_records(
             "last_recorded_at": last.get("Timestamp", ""),
             "transitions": len(rows),
             "history_path": str(csv_file),
+            "letters_count": len(saved_letters),
+            "letters_path": str(letters_file) if letters_file.exists() else "",
         })
 
     summaries.sort(key=lambda item: (item["journal"], item["manuscript_number"], item["title"]))

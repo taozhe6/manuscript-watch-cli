@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
 import time
 from typing import Any
@@ -10,12 +11,15 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from bs4 import BeautifulSoup
 import requests
 
+from manuscript_watch_cli import correspondence
+from manuscript_watch_cli.ledger import existing_letter_keys_for_snapshot
 from manuscript_watch_cli.models import (
     AuthenticationError,
     ConfigError,
     ManuscriptSnapshot,
     ProviderFetchError,
     TargetAccount,
+    sanitize_token,
 )
 
 DEFAULT_RETRIES = 3
@@ -456,13 +460,14 @@ class EJournalPressProvider:
         expected_host: str,
         ejp_id: str,
         timeout: int,
-    ) -> tuple[list[dict[str, str]], str, str]:
+    ) -> tuple[list[dict[str, str]], str, str, list[dict[str, str]]]:
         page_url, html = self._get_entry_page(session, entry, expected_host, ejp_id, timeout)
         soup = BeautifulSoup(html, "lxml")
         title = detail_title(html)
         number = entry["number"] or manuscript_number(soup.get_text(" ", strip=True), page_url)
+        letter_links = correspondence.extract_ejp_letter_links(html, page_url)
         if soup.select_one("table.dump_history_table"):
-            return parse_stage_history(html), title, number
+            return parse_stage_history(html), title, number, letter_links
 
         links = soup.select("a")
         for label in ("current stage", "check status"):
@@ -472,6 +477,9 @@ class EJournalPressProvider:
                     status_url, status_html = self._get_entry_page(
                         session, status_entry, expected_host, ejp_id, timeout
                     )
+                    extra_links = correspondence.extract_ejp_letter_links(status_html, status_url)
+                    seen_keys = {item["key"] for item in letter_links}
+                    letter_links.extend(item for item in extra_links if item["key"] not in seen_keys)
                     status_soup = BeautifulSoup(status_html, "lxml")
                     if status_soup.select_one("table.dump_history_table"):
                         number = number or manuscript_number(
@@ -481,17 +489,24 @@ class EJournalPressProvider:
                             parse_stage_history(status_html),
                             title or detail_title(status_html),
                             number,
+                            letter_links,
                         )
-        return [], title, number
+        return [], title, number, letter_links
 
     def verify_auth(self, account: TargetAccount, *, timeout: int = 20) -> None:
         self._open_session(account, timeout=timeout, retries=2, retry_delay=2.0)
 
     def fetch_submissions(
-        self, account: TargetAccount, *, timeout: int = 20
+        self,
+        account: TargetAccount,
+        *,
+        timeout: int = 20,
+        data_dir: Path | None = None,
+        manuscript_filter: str = "",
     ) -> list[ManuscriptSnapshot]:
         session, home_url, home_html, ejp_id = self._open_session(account, timeout=timeout)
         expected_host = (urlsplit(home_url).hostname or "").lower()
+        ms_norm = manuscript_filter.strip().casefold()
         try:
             folders, candidates = parse_home_entries(home_html, home_url)
             for folder in folders:
@@ -556,11 +571,14 @@ class EJournalPressProvider:
                 title_rank = title_source["title_rank"] if title else 0
                 number = preferred["number"]
                 stage_history: list[dict[str, str]] = []
+                letter_links: list[dict[str, str]] = []
 
                 for entry in sorted(paths, key=lambda item: priorities[item["kind"]]):
-                    stage_history, found_title, found_number = self._history_from_entry(
+                    stage_history, found_title, found_number, found_letters = self._history_from_entry(
                         session, entry, expected_host, ejp_id, timeout
                     )
+                    seen_keys = {item["key"] for item in letter_links}
+                    letter_links.extend(item for item in found_letters if item["key"] not in seen_keys)
                     number = number or found_number
                     if found_title and (not title or title_source["title_rank"] < 2):
                         title = found_title
@@ -574,15 +592,36 @@ class EJournalPressProvider:
                         f"[{ejp_id}] EJP_TABLE: Unable to read full stage history or manuscript number."
                     )
 
+                final_title = title or number
+                fetched_letters: list[dict[str, Any]] = []
+                if letter_links and (
+                    not ms_norm
+                    or ms_norm in number.casefold()
+                    or ms_norm in final_title.casefold()
+                ):
+                    stable_id = sanitize_token(number.strip(), max_length=48)
+                    skip_keys = existing_letter_keys_for_snapshot(
+                        data_dir, account.username, ejp_id, stable_id
+                    )
+                    fetched_letters = correspondence.fetch_ejp_letters_http(
+                        session,
+                        home_url,
+                        letter_links,
+                        skip_keys,
+                        expected_host,
+                        timeout=timeout,
+                    )
+
                 current = {
                     "manuscript_number": number,
-                    "title": title or number,
+                    "title": final_title,
                     "status": stage_history[-1]["status"],
                     "status_date": stage_history[-1]["status_date"],
                     "initial_date_submitted": stage_history[0]["status_date"],
                     "category": ENTRY_NAMES.get(preferred["kind"], preferred["kind"]),
                     "entry_kind": preferred["kind"],
                     "stage_history": stage_history,
+                    "letters": fetched_letters,
                 }
                 if number in observed:
                     prior = observed[number]
@@ -593,6 +632,15 @@ class EJournalPressProvider:
                     if priorities[current["entry_kind"]] < priorities[prior["entry_kind"]]:
                         prior["entry_kind"] = current["entry_kind"]
                         prior["category"] = current["category"]
+                    if current["letters"]:
+                        existing_keys = {
+                            k for item in prior.get("letters", []) for k in item.get("keys", [])
+                        }
+                        prior.setdefault("letters", []).extend(
+                            item
+                            for item in current["letters"]
+                            if not set(item.get("keys", [])).issubset(existing_keys)
+                        )
                     if title_rank > title_ranks[number] or prior["title"] == number:
                         prior["title"] = current["title"]
                         title_ranks[number] = title_rank
@@ -613,6 +661,7 @@ class EJournalPressProvider:
                     status_date=row["status_date"],
                     status=row["status"],
                     stage_history=tuple((s["status"], s["status_date"]) for s in row["stage_history"]),
+                    letters=tuple(row.get("letters", [])),
                 )
                 for row in observed.values()
             ]

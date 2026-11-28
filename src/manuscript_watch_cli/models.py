@@ -113,6 +113,7 @@ class ManuscriptSnapshot:
     docid: str = ""
     guid: str = ""
     stage_history: tuple[tuple[str, str], ...] = ()
+    letters: tuple[dict[str, Any], ...] = ()
 
     @property
     def stable_id(self) -> str:
@@ -127,6 +128,7 @@ class ManuscriptSnapshot:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data.pop("letters", None)
         data["stable_id"] = self.stable_id
         data["stage_history"] = [
             {"status": status, "status_date": status_date}
@@ -143,13 +145,28 @@ class TransitionResult:
     previous_status_date: str
     checked_at: str
     history_path: str
+    letters_path: str = ""
+    new_letters: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "change": self.change,
             "checked_at": self.checked_at,
             "previous_status": self.previous_status,
             "previous_status_date": self.previous_status_date,
             "history_path": self.history_path,
+            "letters_path": self.letters_path,
+            "new_letters_count": len(self.new_letters),
             **self.snapshot.to_dict(),
         }
+        if self.new_letters:
+            payload["new_letters"] = [
+                {
+                    "date": item.get("date", ""),
+                    "subject": item.get("subject", ""),
+                    "label": item.get("label", ""),
+                    "body": item.get("body", ""),
+                }
+                for item in self.new_letters
+            ]
+        return payload
