@@ -349,8 +349,6 @@ def parse_ejp_letter_html(
             fields[name] = compact_spaces(cells[1].get_text(" ", strip=True))
     if not body:
         return None
-    if re.search(r"editor['\u2019]?s?\s+specific\s+comments\s*:\s*$", body, re.I):
-        body = body + " （编辑部未附具体审稿意见）"
     return {
         "key": key,
         "keys": [key],
