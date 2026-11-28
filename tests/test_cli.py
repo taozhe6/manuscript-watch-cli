@@ -326,10 +326,11 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                 status="Under Review",
                 letters=({
                     "key": "ejp:j_id=9&ms_id=10&ms_rev_no=0",
-                    "label": "Prior Round",
+                    "label": "",
                     "date": "2026-03-20",
                     "subject": "Round 0 Notice",
-                    "body": "Round 0 correspondence text.",
+                    "recorded_at": "",
+                    "body": "- **Item 1**: Round 0 correspondence text.",
                 },),
             )
             tr1 = record_snapshot(data_dir, s1, now=datetime(2026, 4, 1, 9, 0, 0))
@@ -362,10 +363,11 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                     },
                     {
                         "key": "ejp:j_id=9&ms_id=10&ms_rev_no=0",
-                        "label": "Prior Round",
+                        "label": "",
                         "date": "2026-03-20",
                         "subject": "Round 0 Notice",
-                        "body": "Round 0 correspondence text.",
+                        "recorded_at": "",
+                        "body": "- **Item 1**: Round 0 correspondence text.",
                     },
                 ),
             )

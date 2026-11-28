@@ -85,9 +85,9 @@ def load_saved_letters(letter_path: str | Path) -> list[dict[str, Any]]:
         idx = 0
         if idx < len(lines) and lines[idx].startswith("## "):
             idx += 1
-        while idx < len(lines) and not lines[idx].strip():
+        if idx < len(lines) and not lines[idx].strip():
             idx += 1
-        while idx < len(lines) and lines[idx].startswith("- **"):
+        while idx < len(lines) and re.match(r"^-\s*\*\*(?:来源入口|发件方|收件方|本地归档)\*\*:", lines[idx]):
             idx += 1
         while idx < len(lines) and not lines[idx].strip():
             idx += 1
