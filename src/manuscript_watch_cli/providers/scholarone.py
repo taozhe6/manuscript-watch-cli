@@ -206,8 +206,19 @@ def parse_queue_table(
         initial_dt = submitted_dt or created_dt
 
         docid = ""
-        if not ms_number:
-            docid = "s1doc_" + hashlib.sha1(f"{title}|{initial_dt}".encode("utf-8")).hexdigest()[:12]
+        contact_btn = tr.select_one("a#contactJournalLnk[data-documentno], a[data-documentno]")
+        delete_btn = tr.select_one("a[data-docid], [data-docid]")
+        for candidate_raw in (
+            (contact_btn.get("data-documentno") or "").strip() if contact_btn is not None else "",
+            (delete_btn.get("data-docid") or "").strip() if delete_btn is not None else "",
+        ):
+            if candidate_raw and candidate_raw.casefold() != "draft" and not candidate_raw.lower().startswith("xik_"):
+                docid = f"s1doc_{candidate_raw.removeprefix('s1doc_')}"
+                break
+        if not docid and not ms_number:
+            row_slot = (tr.get("id") or "").strip()
+            fallback_basis = f"{queue_label}|{initial_dt}|{row_slot}" if (initial_dt or row_slot) else title
+            docid = "s1doc_" + hashlib.sha1(fallback_basis.encode("utf-8")).hexdigest()[:12]
 
         snap = ManuscriptSnapshot(
             provider="scholarone",

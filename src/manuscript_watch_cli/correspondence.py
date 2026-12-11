@@ -495,7 +495,6 @@ def extract_scholarone_letter_links(
         return []
     origin_root = f"{urlsplit(origin_url).scheme}://{urlsplit(origin_url).netloc}/"
     raw_candidates = []
-    opaque_opt_counts: dict[tuple[str, str], int] = {}
     for anchor in container.find_all("a"):
         raw_js = " ".join(filter(None, [anchor.get("href", ""), anchor.get("onclick", "")]))
         if "popwindow" not in raw_js.lower():
@@ -520,24 +519,17 @@ def extract_scholarone_letter_links(
             or ((opt_td.get("data-option") or "").strip() if opt_td is not None else "")
         )
         stable_url_id = _scholarone_stable_url_id(resolved, origin_url)
-        label_norm = label.casefold()
-        if option_id and not stable_url_id:
-            pair = (option_id, label_norm)
-            opaque_opt_counts[pair] = opaque_opt_counts.get(pair, 0) + 1
-        raw_candidates.append((option_id, stable_url_id, label, label_norm, resolved))
+        raw_candidates.append((option_id, stable_url_id, label, resolved))
 
     links = []
     seen = set()
-    for option_id, stable_url_id, label, label_norm, resolved in raw_candidates:
+    for option_id, stable_url_id, label, resolved in raw_candidates:
         if stable_url_id and option_id:
             digest = hashlib.sha1(f"{option_id}|{stable_url_id}".encode("utf-8")).hexdigest()[:12]
             key = f"s1:{option_id}:{digest}"
         elif stable_url_id:
             digest = hashlib.sha1(stable_url_id.encode("utf-8")).hexdigest()[:14]
             key = f"s1:url:{digest}"
-        elif option_id and opaque_opt_counts.get((option_id, label_norm), 0) == 1:
-            label_sig = hashlib.sha1(label_norm.encode("utf-8")).hexdigest()[:8]
-            key = f"s1:{option_id}:{label_sig}"
         else:
             transient = hashlib.sha1(f"{fallback_seed}|{label}|{resolved}".encode("utf-8")).hexdigest()[:14]
             key = f"ephemeral:s1:{transient}"
