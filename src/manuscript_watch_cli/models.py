@@ -59,6 +59,11 @@ def _normalize_journal_slug(raw: str) -> str:
                 f"Elsevier Submission portal ({host}) requires browser SSO; "
                 f"use browser-backed manuscript-watch or Manuscript Desk instead: {raw!r}"
             )
+        if host == "mc.manuscriptcentral.com" and parts:
+            site = parts[0].lower()
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", site):
+                raise ConfigError(f"Invalid ScholarOne journal site: {raw!r}")
+            return f"s1-{site}"
         if host in ("www.editorialmanager.com", "editorialmanager.com") and parts:
             token = parts[0]
         else:

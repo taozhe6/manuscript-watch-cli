@@ -433,3 +433,139 @@ def fetch_ejp_letters_http(
                 file=sys.stderr,
             )
     return fetched
+
+
+def _decode_cf_email_hex(hex_str: str) -> str:
+    cleaned = (hex_str or "").strip()
+    if len(cleaned) < 4 or len(cleaned) % 2 != 0:
+        return ""
+    try:
+        key = int(cleaned[:2], 16)
+        return "".join(
+            chr(int(cleaned[i : i + 2], 16) ^ key) for i in range(2, len(cleaned), 2)
+        )
+    except ValueError:
+        return ""
+
+
+def _decode_cf_emails_in_soup(soup: Any) -> None:
+    for node in soup.select("[data-cfemail]"):
+        decoded = _decode_cf_email_hex(node.get("data-cfemail", ""))
+        if decoded:
+            node.replace_with(decoded)
+
+
+def extract_scholarone_letter_links(
+    container: Any, origin_url: str, fallback_seed: str = ""
+) -> list[dict[str, str]]:
+    if container is None:
+        return []
+    origin_root = f"{urlsplit(origin_url).scheme}://{urlsplit(origin_url).netloc}/"
+    links: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for anchor in container.find_all("a"):
+        raw_js = " ".join(filter(None, [anchor.get("href", ""), anchor.get("onclick", "")]))
+        if "popwindow" not in raw_js.lower():
+            continue
+        m_pop = re.search(
+            r"popWindow\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]*)['\"])?",
+            raw_js,
+            re.I,
+        )
+        if not m_pop:
+            continue
+        rel_target = m_pop.group(1).strip()
+        win_name = (m_pop.group(2) or "").strip().lower()
+        label = compact_spaces(anchor.get_text(" ", strip=True)) or "View Decision Letter"
+        if "proof" in win_name or re.fullmatch(r"view\s+submission", label, re.I):
+            continue
+        resolved = urljoin(origin_root, rel_target.lstrip("/"))
+        row = anchor.find_parent("tr")
+        opt_td = row.find("td", attrs={"data-option": True}) if row is not None else None
+        option_id = (opt_td.get("data-option") or "").strip() if opt_td is not None else ""
+        if option_id:
+            key = f"s1:{option_id}"
+        else:
+            seed = f"{fallback_seed}|{label}"
+            key = "s1:" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+        if key in seen:
+            continue
+        seen.add(key)
+        links.append({"key": key, "label": label, "href": resolved})
+    return links
+
+
+def parse_scholarone_letter_html(
+    html: str, key: str, label: str = "View Decision Letter"
+) -> dict[str, Any] | None:
+    soup = _soup(html)
+    _decode_cf_emails_in_soup(soup)
+    fields: dict[str, str] = {}
+    body = ""
+    for tr in soup.find_all("tr"):
+        cells = tr.find_all(["th", "td"], recursive=False)
+        if len(cells) < 2:
+            continue
+        first_text = compact_spaces(cells[0].get_text(" ", strip=True)).rstrip(":").casefold()
+        if first_text in ("from", "to", "cc", "date", "sent", "subject"):
+            fields[first_text] = compact_spaces(cells[1].get_text(" ", strip=True))
+        elif first_text in ("body", "message"):
+            candidate = html_fragment_to_text(cells[1])
+            if candidate:
+                body = candidate
+    if not body:
+        for tr in soup.find_all("tr"):
+            cells = tr.find_all("td", recursive=False)
+            if len(cells) == 1 and "tablelightcolor" in (cells[0].get("class") or []):
+                if cells[0].find("table") is None:
+                    candidate = html_fragment_to_text(cells[0])
+                    if candidate and len(candidate) > len(body):
+                        body = candidate
+    if not body:
+        return None
+    date_val = fields.get("date") or fields.get("sent", "")
+    if not date_val:
+        first_line = body.splitlines()[0].strip()
+        if re.fullmatch(r"\d{1,2}-[A-Za-z]{3}-\d{4}", first_line):
+            date_val = first_line
+    return {
+        "key": key,
+        "keys": [key],
+        "label": label,
+        "date": date_val,
+        "to": fields.get("to", ""),
+        "from": fields.get("from", ""),
+        "subject": fields.get("subject", ""),
+        "recorded_at": now_utc8_str(),
+        "body": body,
+    }
+
+
+def fetch_scholarone_letters_http(
+    session: Any,
+    referer_url: str,
+    links: list[dict[str, str]],
+    skip_keys: set[str],
+    expected_host: str,
+    timeout: int = 20,
+) -> list[dict[str, Any]]:
+    fetched: list[dict[str, Any]] = []
+    for link in links:
+        if link["key"] in skip_keys:
+            continue
+        if (urlsplit(link["href"]).hostname or "").lower() != expected_host.lower():
+            continue
+        try:
+            resp = session.get(link["href"], headers={"Referer": referer_url}, timeout=timeout)
+            resp.raise_for_status()
+            if (urlsplit(resp.url).hostname or "").lower() != expected_host.lower():
+                continue
+            parsed = parse_scholarone_letter_html(resp.text, link["key"], link["label"])
+            if parsed is not None:
+                fetched.append(parsed)
+        except Exception as error:
+            print(
+                f"mwatch: skipped ScholarOne letter {link['key']}: {_redact_url_query(str(error))}",
+                file=sys.stderr,
+            )
+    return fetched

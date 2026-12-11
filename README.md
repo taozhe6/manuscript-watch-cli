@@ -10,6 +10,7 @@ It polls journal submission portals over HTTPS, records status transitions (incl
 - **Built-in Providers**:
   - `editorial_manager`: pure-HTTP Editorial Manager session (`editorialmanager.com/<journal>/`, `role=author`).
   - `ejournalpress`: pure-HTTP eJournalPress session (`<slug>.msubmit.net` such as IOVS, TVST, JOV, plus `manuscripts.jama*.com` portals when reachable without interactive CAPTCHA), verifying folder counts and backfilling complete Day-1 `dump_history_table` stage timelines (`R1` / `R2` isolated).
+  - `scholarone`: pure-HTTP Clarivate ScholarOne Manuscripts session (`mc.manuscriptcentral.com/<site>` such as BJO), verifying sidebar queue counts and archiving recent editorial correspondence (`letters.md`).
 - **Offline History Ledger**: Appends transitions to per-manuscript `history.csv` files; `status` and `history` read local ledgers without network requests.
 - **Stream Discipline**: Diagnostic messages go to `stderr`; structured records (`--format table|json|jsonl|tsv`) go to `stdout` and honor `NO_COLOR`.
 - **Semantic Exit Codes**: `--exit-code-on-change` exits with `2` when a manuscript is newly recorded or changes status.
