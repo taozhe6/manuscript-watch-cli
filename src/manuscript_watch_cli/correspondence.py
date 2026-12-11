@@ -455,14 +455,47 @@ def _decode_cf_emails_in_soup(soup: Any) -> None:
             node.replace_with(decoded)
 
 
+def _scholarone_stable_url_id(resolved_url: str, origin_url: str) -> str:
+    u = urlsplit(resolved_url)
+    origin_parts = [p for p in urlsplit(origin_url).path.strip("/").split("/") if p]
+    site_prefix = f"/{origin_parts[0].lower()}" if origin_parts else ""
+    rel_path = u.path.rstrip("/")
+    if site_prefix and rel_path.lower() == site_prefix:
+        rel_path = ""
+    qs = parse_qs(u.query, keep_blank_values=False)
+    stable_qs = []
+    for k in sorted(qs):
+        kl = k.lower()
+        if kl in ("xik", "xik_postact", "_", "timestamp"):
+            continue
+        vals = [v for v in qs[k] if not v.lower().startswith("xik_")]
+        if vals:
+            stable_qs.append(f"{kl}={','.join(vals)}")
+    pieces = [p for p in (rel_path, "&".join(stable_qs)) if p]
+    return "?".join(pieces)
+
+
+def scholarone_subject_matches_ms(subject: str, manuscript_number: str) -> bool:
+    ms = (manuscript_number or "").strip()
+    if not ms:
+        return False
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_.-])"
+        + re.escape(ms)
+        + r"(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])",
+        re.I,
+    )
+    return bool(pattern.search(subject or ""))
+
+
 def extract_scholarone_letter_links(
     container: Any, origin_url: str, fallback_seed: str = ""
 ) -> list[dict[str, str]]:
     if container is None:
         return []
     origin_root = f"{urlsplit(origin_url).scheme}://{urlsplit(origin_url).netloc}/"
-    links: list[dict[str, str]] = []
-    seen: set[str] = set()
+    raw_candidates = []
+    opaque_opt_counts: dict[tuple[str, str], int] = {}
     for anchor in container.find_all("a"):
         raw_js = " ".join(filter(None, [anchor.get("href", ""), anchor.get("onclick", "")]))
         if "popwindow" not in raw_js.lower():
@@ -482,12 +515,32 @@ def extract_scholarone_letter_links(
         resolved = urljoin(origin_root, rel_target.lstrip("/"))
         row = anchor.find_parent("tr")
         opt_td = row.find("td", attrs={"data-option": True}) if row is not None else None
-        option_id = (opt_td.get("data-option") or "").strip() if opt_td is not None else ""
-        if option_id:
-            key = f"s1:{option_id}"
+        option_id = (
+            (anchor.get("data-option") or "").strip()
+            or ((opt_td.get("data-option") or "").strip() if opt_td is not None else "")
+        )
+        stable_url_id = _scholarone_stable_url_id(resolved, origin_url)
+        label_norm = label.casefold()
+        if option_id and not stable_url_id:
+            pair = (option_id, label_norm)
+            opaque_opt_counts[pair] = opaque_opt_counts.get(pair, 0) + 1
+        raw_candidates.append((option_id, stable_url_id, label, label_norm, resolved))
+
+    links = []
+    seen = set()
+    for option_id, stable_url_id, label, label_norm, resolved in raw_candidates:
+        if stable_url_id and option_id:
+            digest = hashlib.sha1(f"{option_id}|{stable_url_id}".encode("utf-8")).hexdigest()[:12]
+            key = f"s1:{option_id}:{digest}"
+        elif stable_url_id:
+            digest = hashlib.sha1(stable_url_id.encode("utf-8")).hexdigest()[:14]
+            key = f"s1:url:{digest}"
+        elif option_id and opaque_opt_counts.get((option_id, label_norm), 0) == 1:
+            label_sig = hashlib.sha1(label_norm.encode("utf-8")).hexdigest()[:8]
+            key = f"s1:{option_id}:{label_sig}"
         else:
-            seed = f"{fallback_seed}|{label}"
-            key = "s1:" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+            transient = hashlib.sha1(f"{fallback_seed}|{label}|{resolved}".encode("utf-8")).hexdigest()[:14]
+            key = f"ephemeral:s1:{transient}"
         if key in seen:
             continue
         seen.add(key)
@@ -528,14 +581,18 @@ def parse_scholarone_letter_html(
         first_line = body.splitlines()[0].strip()
         if re.fullmatch(r"\d{1,2}-[A-Za-z]{3}-\d{4}", first_line):
             date_val = first_line
+    subject_val = fields.get("subject", "")
+    persisted_key = key
+    if key.startswith("ephemeral:"):
+        persisted_key = "s1:fp:" + letter_fingerprint({"subject": subject_val, "body": body})
     return {
-        "key": key,
-        "keys": [key],
+        "key": persisted_key,
+        "keys": [persisted_key],
         "label": label,
         "date": date_val,
         "to": fields.get("to", ""),
         "from": fields.get("from", ""),
-        "subject": fields.get("subject", ""),
+        "subject": subject_val,
         "recorded_at": now_utc8_str(),
         "body": body,
     }

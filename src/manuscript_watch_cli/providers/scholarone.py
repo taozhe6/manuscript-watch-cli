@@ -482,13 +482,12 @@ class ScholarOneProvider:
                         snap, links = gathered[key]
                         if not snap.manuscript_number:
                             continue
-                        pat = re.compile(
-                            r"(?<![A-Za-z0-9])" + re.escape(snap.manuscript_number) + r"(?![A-Za-z0-9])",
-                            re.I,
-                        )
                         seen = {item["key"] for item in links}
                         for em in email_items:
-                            if pat.search(em["subject"]) and em["key"] not in seen:
+                            if (
+                                correspondence.scholarone_subject_matches_ms(em["subject"], snap.manuscript_number)
+                                and em["key"] not in seen
+                            ):
                                 links.append({"key": em["key"], "label": em["subject"], "href": em["href"]})
                                 seen.add(em["key"])
                 except requests.RequestException:

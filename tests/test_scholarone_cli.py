@@ -73,5 +73,87 @@ class ScholarOneCliTests(unittest.TestCase):
         self.assertEqual(parsed["from"], "editorial@example.org")
 
 
+    def test_distinct_letter_keys_for_same_subject_and_multi_link_rows(self) -> None:
+        from bs4 import BeautifulSoup
+        from unittest.mock import Mock
+        from manuscript_watch_cli.providers.scholarone import parse_recent_emails
+
+        emails_html = (
+            "<html><body><table id='PICKED_EMAIL'><tbody>"
+            "<tr><td data-label='Subject'>BJO - Manuscript ID bjo-2026-400123</td>"
+            "<td data-label='Action'><a href=\"javascript:popWindow('/letter?id=101','email_preview')\">View</a></td></tr>"
+            "<tr><td data-label='Subject'>BJO - Manuscript ID bjo-2026-400123</td>"
+            "<td data-label='Action'><a href=\"javascript:popWindow('/letter?id=102','email_preview')\">View</a></td></tr>"
+            "</tbody></table></body></html>"
+        )
+        items = parse_recent_emails(emails_html, f"{BASE_URL}/bjo")
+        self.assertEqual(len(items), 2)
+        self.assertNotEqual(items[0]["key"], items[1]["key"])
+
+        def fake_get(url: str, **kwargs: object) -> Mock:
+            body_txt = "First letter body" if "id=101" in url else "Second letter body"
+            resp = Mock()
+            resp.url = url
+            resp.status_code = 200
+            resp.raise_for_status = lambda: None
+            resp.text = (
+                "<html><body><table><tr><td>Subject:</td><td>BJO - Manuscript ID bjo-2026-400123</td></tr>"
+                f"<tr><td>Body:</td><td>12-Dec-2026<br/>{body_txt}</td></tr></table></body></html>"
+            )
+            return resp
+
+        sess = Mock()
+        sess.get.side_effect = fake_get
+        first_only = correspondence.fetch_scholarone_letters_http(
+            sess, f"{BASE_URL}/bjo", [items[0]], set(), expected_host="mc.manuscriptcentral.com"
+        )
+        self.assertEqual(len(first_only), 1)
+        skip = correspondence.saved_letter_keys(first_only)
+        second_poll = correspondence.fetch_scholarone_letters_http(
+            sess, f"{BASE_URL}/bjo", items, skip, expected_host="mc.manuscriptcentral.com"
+        )
+        self.assertEqual(len(second_poll), 1)
+        self.assertIn("Second letter body", second_poll[0]["body"])
+
+        # Same data-option row with multiple distinct links or opaque PARAMS links
+        row_soup = BeautifulSoup(
+            "<table><tr><td data-option='328316'></td>"
+            "<td><a href=\"javascript:popWindow('bjo?PARAMS=xik_a1','email_preview')\">View</a>"
+            "<a href=\"javascript:popWindow('bjo?PARAMS=xik_b2','email_preview')\">View</a></td></tr></table>",
+            "lxml",
+        )
+        multi = correspondence.extract_scholarone_letter_links(row_soup, f"{BASE_URL}/bjo", fallback_seed="bjo-2025-328316")
+        self.assertEqual(len(multi), 2)
+        self.assertNotEqual(multi[0]["key"], multi[1]["key"])
+        self.assertTrue(all(item["key"].startswith("ephemeral:s1:") for item in multi))
+
+    def test_revision_email_does_not_leak_into_original_submission(self) -> None:
+        self.assertTrue(
+            correspondence.scholarone_subject_matches_ms(
+                "Decision on Manuscript ID bjo-2026-400123.", "bjo-2026-400123"
+            )
+        )
+        self.assertFalse(
+            correspondence.scholarone_subject_matches_ms(
+                "Decision on Manuscript ID bjo-2026-400123.R1", "bjo-2026-400123"
+            )
+        )
+        self.assertFalse(
+            correspondence.scholarone_subject_matches_ms(
+                "Decision on Manuscript ID bjo-2026-400123.R2.", "bjo-2026-400123"
+            )
+        )
+        self.assertTrue(
+            correspondence.scholarone_subject_matches_ms(
+                "Decision on Manuscript ID bjo-2026-400123.R1.", "bjo-2026-400123.R1"
+            )
+        )
+        self.assertFalse(
+            correspondence.scholarone_subject_matches_ms(
+                "Decision on Manuscript ID bjo-2026-400123.R10", "bjo-2026-400123.R1"
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
