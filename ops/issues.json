@@ -1,0 +1,97 @@
+{
+  "repo": "taozhe6/manuscript-watch-cli",
+  "areas": [
+    "area:scraper",
+    "area:ledger",
+    "area:cli",
+    "area:security"
+  ],
+  "idea": {},
+  "label_specs": [
+    [
+      "P0",
+      "B60205",
+      "紧急阻断：主链路报错、丢数据、越权风险或核心流程停摆"
+    ],
+    [
+      "P1",
+      "D93F0B",
+      "高优排期：近期高频刚需或核心工作流提效"
+    ],
+    [
+      "P2",
+      "1D76DB",
+      "常规迭代：标准功能演进、结构打磨与常规维护"
+    ],
+    [
+      "P3",
+      "6E7781",
+      "远期储备：低频长尾构想或实验性探索"
+    ],
+    [
+      "type:bug",
+      "D73A4A",
+      "故障缺陷：报错、卡死、越界或静默吞异常"
+    ],
+    [
+      "type:feature",
+      "0E8A16",
+      "新增特性：新模块、新通道或新交互能力"
+    ],
+    [
+      "type:improvement",
+      "A2EEEF",
+      "体验调优：磨平日常摩擦、性能与结构收敛"
+    ],
+    [
+      "type:task",
+      "5319E7",
+      "工程维护：架构收敛、配置复核或线上留证清单"
+    ],
+    [
+      "area:scraper",
+      "BFD4F2",
+      "五大投稿系统状态抓取适配器"
+    ],
+    [
+      "area:ledger",
+      "C2E0C6",
+      "状态历史 CSV 与三线表同步"
+    ],
+    [
+      "area:cli",
+      "FEF2C0",
+      "命令行入口与返回码契约"
+    ],
+    [
+      "area:security",
+      "D4C5F9",
+      "凭据脱敏与失败封闭保护"
+    ],
+    [
+      "status:triage",
+      "EDEDED",
+      "待分诊：刚记入未查根因；仅做只读取证与方案草拟"
+    ],
+    [
+      "status:needs-decision",
+      "FBCA04",
+      "待拍板：含 D1/D2 方案分岔等人工裁决；schedule 跳过编码"
+    ],
+    [
+      "status:ready",
+      "0E8A16",
+      "可开工：方案已定或根因明确；schedule 按 P0->P3 自动领单"
+    ],
+    [
+      "status:in-progress",
+      "BFDADC",
+      "处理中：已由当前会话或定时 Agent 认领执行"
+    ],
+    [
+      "status:blocked",
+      "B60205",
+      "外部阻塞：受上游依赖、外部权限或前置工单卡住"
+    ]
+  ]
+}

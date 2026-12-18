@@ -1,0 +1,52 @@
+name: "故障缺陷 (Bug)"
+description: "实机报错、卡死、解析越界或静默吞异常"
+title: "fix(mwatch-cli): "
+labels: ["type:bug", "status:triage"]
+body:
+  - type: dropdown
+    id: priority
+    attributes:
+      label: "初始优先级"
+      options:
+        - "P1 - 高优排期（影响核心主链路）"
+        - "P0 - 紧急阻断（丢数据、越权或服务停摆）"
+        - "P2 - 常规迭代（低频边界异常）"
+        - "P3 - 远期观察（极低频次要现象）"
+      default: 0
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: "所属模块域"
+      multiple: true
+      options:
+        - "area:scraper（五大投稿系统状态抓取适配器）"
+        - "area:ledger（状态历史 CSV 与三线表同步）"
+        - "area:cli（命令行入口与返回码契约）"
+        - "area:security（凭据脱敏与失败封闭保护）"
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: "现象与实机证据（UTC+8）"
+      placeholder: "发生时间、复现命令、关键报错日志及上下文"
+    validations:
+      required: true
+  - type: textarea
+    id: evidence_dir
+    attributes:
+      label: "纯数字证据目录（issues/<单号>/）与关联会话锚点"
+      description: "选填：留空提交后将自动隐藏空白段；Agent 排障或有外部附件时按实填写"
+      placeholder: "远端 issue-evidence 分支 issues/<单号>/、本机 _archive/issue-evidence/manuscript-watch-cli/<单号>/ 及关联对话标题"
+    validations:
+      required: false
+  - type: textarea
+    id: resolution
+    attributes:
+      label: "根因与处置方案"
+      description: "选填：留空提交后将自动隐藏空白段"
+      placeholder: "改动文件与验证条件；涉及取舍时按 D1 列出 A（推荐）/ B"
+    validations:
+      required: false

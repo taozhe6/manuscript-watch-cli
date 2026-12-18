@@ -1,0 +1,52 @@
+name: "体验调优 (Improvement)"
+description: "日常使用摩擦、性能收敛或结构打磨"
+title: "improve(mwatch-cli): "
+labels: ["type:improvement", "status:triage"]
+body:
+  - type: dropdown
+    id: priority
+    attributes:
+      label: "初始优先级"
+      options:
+        - "P0 - 紧急阻断（主力链路失联、数据安全风险或阻断性前置项）"
+        - "P1 - 高优排期（近期高频刚需或核心工作流提效）"
+        - "P2 - 常规迭代（标准功能演进、结构打磨与常规维护）"
+        - "P3 - 远期储备（低频长尾构想或实验性探索）"
+      default: 2
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: "所属模块域"
+      multiple: true
+      options:
+        - "area:scraper（五大投稿系统状态抓取适配器）"
+        - "area:ledger（状态历史 CSV 与三线表同步）"
+        - "area:cli（命令行入口与返回码契约）"
+        - "area:security（凭据脱敏与失败封闭保护）"
+    validations:
+      required: true
+  - type: textarea
+    id: friction
+    attributes:
+      label: "当前摩擦点与期望效果"
+      placeholder: "日常卡手处、耗时损耗及改完后的目标体验"
+    validations:
+      required: true
+  - type: textarea
+    id: evidence_dir
+    attributes:
+      label: "纯数字证据目录（issues/<单号>/）与关联会话锚点"
+      description: "选填：留空提交后将自动隐藏空白段；Agent 排障或有外部附件时按实填写"
+      placeholder: "远端 issue-evidence 分支 issues/<单号>/、本机 _archive/issue-evidence/manuscript-watch-cli/<单号>/ 及关联对话标题"
+    validations:
+      required: false
+  - type: textarea
+    id: plan
+    attributes:
+      label: "落点与待拍板项"
+      description: "选填：留空提交后将自动隐藏空白段"
+      placeholder: "涉及脚本路径；存在取舍时给出 D1 的 A（推荐）/ B"
+    validations:
+      required: false
