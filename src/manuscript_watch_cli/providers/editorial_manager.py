@@ -24,6 +24,15 @@ from manuscript_watch_cli.models import (
 BASE_URL = "https://www.editorialmanager.com"
 DEFAULT_RETRIES = 3
 RETRY_DELAY_SECONDS = 4.0
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+BANNER_RE = re.compile(
+    r"(?:you\s+are\s+logged\s+in\s+as|logged\s+in\s+as)\s*:?\s*([^\r\n|<>]{2,90})",
+    re.I,
+)
+PAGINATION_RE = re.compile(
+    r"\bPage:\s*([\d,]+)\s+of\s+([\d,]+)\s*\(\s*([\d,]+)\s+total\b[^)]*\)",
+    re.I,
+)
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -35,12 +44,17 @@ DEFAULT_HEADERS = {
 }
 
 
-def build_full_page_url(url: str) -> str:
+def build_page_url(url: str, page_number: int = 1) -> str:
     parsed = urlsplit(url)
     query = parse_qs(parsed.query, keep_blank_values=True)
     query["size1"] = ["500"]
     query["size2"] = ["500"]
+    query["currentPage"] = [str(page_number)]
     return urlunsplit(parsed._replace(query=urlencode(query, doseq=True)))
+
+
+def build_full_page_url(url: str) -> str:
+    return build_page_url(url, page_number=1)
 
 
 def _extract_hidden_inputs(html: str) -> dict[str, str]:
@@ -61,6 +75,20 @@ def _is_login_screen(soup: BeautifulSoup) -> bool:
     if soup.select_one('input[type="password"]'):
         return True
     return soup.find("form", attrs={"name": "loginForm"}) is not None
+
+
+def _verify_banner_identity(html: str, account: TargetAccount) -> None:
+    if not EMAIL_RE.fullmatch(account.username.strip()):
+        return
+    match = BANNER_RE.search(html or "")
+    if not match:
+        return
+    banner_emails = {m.group(0).casefold() for m in EMAIL_RE.finditer(match.group(1))}
+    if banner_emails and account.username.strip().casefold() not in banner_emails:
+        raise AuthenticationError(
+            f"[{account.journal_slug}] Logged-in email ({sorted(banner_emails)[0]}) "
+            f"does not match configured username ({account.username})."
+        )
 
 
 def _find_column(row: dict[str, str], candidates: list[str]) -> str:
@@ -119,20 +147,34 @@ def _parse_submission_rows(
 
     table = soup.find("table", id="datatable") or soup.find("table", id="searchresults")
     if not table:
-        return []
+        raise ProviderFetchError(
+            f"[{account.journal_slug}] Category {category_label!r} is missing table#datatable or table#searchresults."
+        )
 
     thead = table.find("thead")
     tbody = table.find("tbody")
     if not thead or not tbody:
-        return []
+        raise ProviderFetchError(
+            f"[{account.journal_slug}] Category {category_label!r} table is missing thead or tbody."
+        )
 
     headers = [th.get_text(" ", strip=True) for th in thead.find_all("th")]
+    if not any("title" in h.casefold() for h in headers):
+        raise ProviderFetchError(
+            f"[{account.journal_slug}] Category {category_label!r} table is missing a Title column."
+        )
+    is_draft_category = bool(
+        re.search(r"\b(?:incomplete|draft|unsubmitted|sent\s+back)\b", category_label, re.I)
+    )
     rows_out: list[tuple[ManuscriptSnapshot, list[dict[str, str]]]] = []
 
-    for row in tbody.find_all("tr"):
+    for row_index, row in enumerate(tbody.find_all("tr"), 1):
         cells = [child for child in row.children if getattr(child, "name", None) == "td"]
         if len(cells) != len(headers):
-            continue
+            raise ProviderFetchError(
+                f"[{account.journal_slug}] Category {category_label!r} row {row_index} column count "
+                f"({len(cells)}) disagrees with header count ({len(headers)})."
+            )
 
         col_map = {
             headers[idx]: " ".join(cells[idx].get_text(" ", strip=True).split())
@@ -172,10 +214,26 @@ def _parse_submission_rows(
 
         ms_number = extracted_ms.strip() or _find_column(col_map, ["manuscriptnumber"])
         title = _find_column(col_map, ["title"]) or "Untitled"
-        status = (
-            _find_column(col_map, ["currentstatus", "status", "finaldisposition"])
-            or category_label
+        raw_status = _find_column(
+            col_map,
+            [
+                "currentstatus",
+                "manuscriptstatus",
+                "currentmanuscriptstatus",
+                "status",
+                "finaldisposition",
+                "disposition",
+            ],
         )
+        if not raw_status:
+            if ms_number and not is_draft_category:
+                raise ProviderFetchError(
+                    f"[{account.journal_slug}] Category {category_label!r} manuscript {ms_number!r} "
+                    "is missing status column content."
+                )
+            status = category_label
+        else:
+            status = raw_status
         status_date = _find_column(col_map, ["statusdate"])
         initial_submitted = _find_column(
             col_map, ["submissionbegan", "initialdate", "datesubmitted"]
@@ -278,6 +336,7 @@ class EditorialManagerProvider:
                         "PublisherMainMenu.aspx",
                     )
                 ):
+                    _verify_banner_identity(body, account)
                     return session, base_url
 
                 raise AuthenticationError(
@@ -313,41 +372,80 @@ class EditorialManagerProvider:
                 timeout=timeout,
             )
             menu_resp.raise_for_status()
+            _verify_banner_identity(menu_resp.text, account)
             categories = parse_author_menu(menu_resp.text, base_url)
 
             all_items: list[ManuscriptSnapshot] = []
             for cat in categories:
                 if cat["count"] <= 0:
                     continue
-                resp = session.get(cat["url"], headers={"Referer": menu_url}, timeout=timeout)
-                resp.raise_for_status()
-                soup = BeautifulSoup(resp.text, "lxml")
-                if soup.find("select", attrs={"name": "size1"}):
+                collected: dict[str, tuple[ManuscriptSnapshot, list[dict[str, str]], str]] = {}
+                page_number = 1
+                while len(collected) < cat["count"]:
+                    if page_number > 25:
+                        raise ProviderFetchError(
+                            f"[{account.journal_slug}] Pagination loop in category {cat['label']!r}."
+                        )
+                    target_url = build_page_url(cat["url"], page_number=page_number)
                     resp = session.get(
-                        build_full_page_url(cat["url"]),
-                        headers={"Referer": cat["url"]},
+                        target_url,
+                        headers={"Referer": menu_url if page_number == 1 else cat["url"]},
                         timeout=timeout,
                     )
                     resp.raise_for_status()
-                rows = _parse_submission_rows(
-                    resp.text, account=account, category_label=cat["label"]
-                )
-                for snap, letter_links in rows:
-                    if letter_links and (
+                    page_rows = _parse_submission_rows(
+                        resp.text, account=account, category_label=cat["label"]
+                    )
+                    page_matches = PAGINATION_RE.findall(
+                        BeautifulSoup(resp.text, "lxml").get_text(" ", strip=True)
+                    )
+                    if page_matches:
+                        cur_p, last_p, total_c = (
+                            int(val.replace(",", "")) for val in page_matches[0]
+                        )
+                        if cur_p != page_number or cur_p > last_p or total_c != cat["count"]:
+                            raise ProviderFetchError(
+                                f"[{account.journal_slug}] Category {cat['label']!r} pagination total "
+                                f"({total_c}) disagrees with menu count ({cat['count']})."
+                            )
+                    before = len(collected)
+                    for snap, letter_links in page_rows:
+                        if snap.stable_id in collected:
+                            raise ProviderFetchError(
+                                f"[{account.journal_slug}] Duplicate manuscript {snap.stable_id!r} "
+                                f"in category {cat['label']!r}."
+                            )
+                        collected[snap.stable_id] = (snap, letter_links, resp.url)
+                    if len(collected) == cat["count"]:
+                        break
+                    if len(collected) == before or len(collected) > cat["count"]:
+                        raise ProviderFetchError(
+                            f"[{account.journal_slug}] Category {cat['label']!r} row count "
+                            f"({len(collected)}) disagrees with menu count ({cat['count']})."
+                        )
+                    page_number += 1
+
+                for snap, letter_links, referer_url in collected.values():
+                    matches = (
                         not ms_norm
                         or ms_norm in snap.manuscript_number.casefold()
                         or ms_norm in snap.title.casefold()
-                    ):
+                    )
+                    if not matches:
+                        continue
+                    if letter_links:
                         skip_keys = existing_letter_keys_for_snapshot(
                             data_dir,
                             account.username,
                             account.journal_slug,
                             snap.stable_id,
+                            docid=snap.docid,
+                            guid=snap.guid,
                         )
                         fetched = correspondence.fetch_em_letters_http(
                             session,
                             base_url,
-                            resp.url,
+                            referer_url,
                             letter_links,
                             skip_keys,
                             headers=DEFAULT_HEADERS,

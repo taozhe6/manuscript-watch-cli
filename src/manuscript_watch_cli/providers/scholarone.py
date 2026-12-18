@@ -26,6 +26,7 @@ BASE_HOST = "mc.manuscriptcentral.com"
 BASE_URL = f"https://{BASE_HOST}"
 DEFAULT_RETRIES = 3
 RETRY_DELAY_SECONDS = 3.0
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -130,7 +131,7 @@ def _extract_title(cell: Any) -> str:
             if parts:
                 break
             continue
-        text = _compact(str(node) if isinstance(node, NavigableString) else node.get_text(" ", strip=True))
+        text = _compact(str(node) if type(node) is NavigableString else node.get_text(" ", strip=True))
         if not text:
             continue
         if ACTION_TRAILING_RE.match(text):
@@ -139,10 +140,20 @@ def _extract_title(cell: Any) -> str:
     return _compact(" ".join(parts)) or "Untitled"
 
 
-def _extract_status_and_date(status_cell: Any, queue_label: str, fallback_date: str) -> tuple[str, str]:
+def _extract_status_and_date(
+    status_cell: Any,
+    queue_label: str,
+    fallback_date: str,
+    *,
+    is_draft: bool = False,
+) -> tuple[str, str]:
+    draft_queue = is_draft or bool(re.search(r"\b(?:draft|unsubmitted)\b", queue_label, re.I))
     if status_cell is None:
-        default_st = "Incomplete submission" if re.search(r"\b(?:draft|unsubmitted)\b", queue_label, re.I) else queue_label
-        return default_st, fallback_date
+        if draft_queue:
+            return "Incomplete submission", fallback_date
+        raise ProviderFetchError(
+            f"ScholarOne queue {queue_label!r} contains a submitted row missing its status cell."
+        )
     bullets = [
         _compact(sp.get_text(" ", strip=True))
         for sp in status_cell.select("span.pagecontents")
@@ -150,8 +161,14 @@ def _extract_status_and_date(status_cell: Any, queue_label: str, fallback_date: 
         and not re.match(r"^contact\s+journal$", _compact(sp.get_text(" ", strip=True)), re.I)
     ]
     primary = bullets[0] if bullets else _compact(status_cell.get_text(" ", strip=True))
+    if re.match(r"^contact\s+journal$", primary, re.I):
+        primary = ""
     if not primary:
-        primary = "Incomplete submission" if re.search(r"\b(?:draft|unsubmitted)\b", queue_label, re.I) else queue_label
+        if draft_queue:
+            return "Incomplete submission", fallback_date
+        raise ProviderFetchError(
+            f"ScholarOne queue {queue_label!r} contains a submitted row with empty status text."
+        )
     m_date = PARENTHESIZED_DATE_RE.match(primary)
     if m_date and m_date.group(1).strip():
         return m_date.group(1).strip(), m_date.group(2).strip()
@@ -194,7 +211,8 @@ def parse_queue_table(
                 by_label[lbl] = td
 
         raw_id = _compact(by_label["id"].get_text(" ", strip=True)) if "id" in by_label else ""
-        ms_number = "" if (not raw_id or raw_id.casefold() in ("draft", "unsubmitted")) else raw_id
+        is_draft_id = not raw_id or raw_id.casefold() in ("draft", "unsubmitted")
+        ms_number = "" if is_draft_id else raw_id
         title = _extract_title(by_label.get("title"))
 
         submitted_dt = _compact(by_label["submitted"].get_text(" ", strip=True)) if "submitted" in by_label else ""
@@ -202,7 +220,12 @@ def parse_queue_table(
         explicit_dt = _compact(by_label["status date"].get_text(" ", strip=True)) if "status date" in by_label else ""
         fallback_dt = explicit_dt or submitted_dt or created_dt
 
-        status, status_dt = _extract_status_and_date(by_label.get("status"), queue_label, fallback_dt)
+        status, status_dt = _extract_status_and_date(
+            by_label.get("status"),
+            queue_label,
+            fallback_dt,
+            is_draft=is_draft_id,
+        )
         initial_dt = submitted_dt or created_dt
 
         docid = ""
@@ -338,12 +361,20 @@ class ScholarOneProvider:
                 ):
                     raise AuthenticationError(f"[{account.journal_slug}] ScholarOne rejected credentials.")
 
+                dropdown = soup2.find(id="accountDropdownId")
                 logged_in = (
-                    soup2.find(id="accountDropdownId") is not None
+                    dropdown is not None
                     or soup2.find("a", string=re.compile(r"^\s*log\s*out\s*$", re.I)) is not None
                 )
                 if not logged_in:
                     raise AuthenticationError(f"[{account.journal_slug}] ScholarOne login did not establish an authenticated session.")
+                if dropdown is not None and EMAIL_RE.fullmatch(account.username.strip()):
+                    dropdown_emails = {m.group(0).casefold() for m in EMAIL_RE.finditer(dropdown.get_text(" ", strip=True))}
+                    if dropdown_emails and account.username.strip().casefold() not in dropdown_emails:
+                        raise AuthenticationError(
+                            f"[{account.journal_slug}] ScholarOne logged-in email ({sorted(dropdown_emails)[0]}) "
+                            f"does not match configured username ({account.username})."
+                        )
 
                 if soup2.select("ul.nav-list li.nav-submenu"):
                     return session, r2.url, r2.text
@@ -505,13 +536,15 @@ class ScholarOneProvider:
                     pass
 
             snapshots: list[ManuscriptSnapshot] = []
-            for snap, links in gathered.values():
-                if links and matches_filter(snap):
+            for key in matched_keys:
+                snap, links = gathered[key]
+                if links:
                     skip_keys = existing_letter_keys_for_snapshot(
                         data_dir,
                         account.username,
                         account.journal_slug,
                         snap.stable_id,
+                        docid=snap.docid,
                     )
                     fetched = correspondence.fetch_scholarone_letters_http(
                         session,

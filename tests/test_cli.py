@@ -10,10 +10,24 @@ import tempfile
 import unittest
 
 from manuscript_watch_cli.cli import main
-from manuscript_watch_cli.ledger import existing_letter_keys_for_snapshot, list_latest_records, record_snapshot
-from manuscript_watch_cli.models import ConfigError, ExitCode, ManuscriptSnapshot, TargetAccount, _normalize_journal_slug
+from manuscript_watch_cli.ledger import (
+    existing_letter_keys_for_snapshot,
+    iter_ledger_files,
+    list_latest_records,
+    record_snapshot,
+)
+from manuscript_watch_cli.models import (
+    AuthenticationError,
+    ConfigError,
+    ExitCode,
+    ManuscriptSnapshot,
+    ProviderFetchError,
+    TargetAccount,
+    _normalize_journal_slug,
+)
 from manuscript_watch_cli.providers import register_provider
 from manuscript_watch_cli.providers.editorial_manager import (
+    _verify_banner_identity,
     build_full_page_url,
     parse_author_menu,
     parse_submission_table,
@@ -44,7 +58,7 @@ class ManuscriptWatchCliTests(unittest.TestCase):
             code = main(argv)
         return code, out.getvalue(), err.getvalue()
 
-    def test_editorial_manager_parsers(self) -> None:
+    def test_editorial_manager_parsers_and_fail_closed_guards(self) -> None:
         menu_html = """
         <html><body>
           <fieldset class="datatablecontainer">
@@ -77,7 +91,7 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                 <th>Title</th>
                 <th>Initial Date Submitted</th>
                 <th>Status Date</th>
-                <th>Current Status</th>
+                <th>Manuscript Status</th>
               </tr>
             </thead>
             <tbody>
@@ -96,7 +110,7 @@ class ManuscriptWatchCliTests(unittest.TestCase):
         acc = TargetAccount(
             journal="gastro",
             name="Gastroenterology",
-            username="alice",
+            username="alice@example.org",
             secret="secret",
         )
         snaps = parse_submission_table(
@@ -111,15 +125,43 @@ class ManuscriptWatchCliTests(unittest.TestCase):
         self.assertEqual(snaps[0].title, "Automated Endoscopy Benchmark")
         self.assertEqual(snaps[0].status, "Under Review")
 
+        with self.assertRaises(ProviderFetchError):
+            parse_submission_table("<html><body>No table here</body></html>", account=acc, category_label="Submissions Being Processed")
+
+        empty_status_html = table_html.replace("<td>Under Review</td>", "<td></td>")
+        with self.assertRaises(ProviderFetchError):
+            parse_submission_table(empty_status_html, account=acc, category_label="Submissions Being Processed")
+
+        with self.assertRaises(AuthenticationError):
+            _verify_banner_identity("You are logged in as: bob@example.org", acc)
+        _verify_banner_identity("You are logged in as: alice@example.org", acc)
+
     def test_elsevier_submission_urls_point_to_browser_trackers(self) -> None:
         for host in ("submit.elsevier.com", "submit.editorialmanager.com"):
             with self.assertRaisesRegex(ConfigError, "Elsevier Submission portal .* browser SSO"):
                 _normalize_journal_slug(f"https://{host}/THEOCULARSURFACE/submissions")
 
-    def test_ledger_transitions_and_folder_rename(self) -> None:
+    def test_ledger_transitions_folder_rename_and_draft_promotion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
-            s1 = ManuscriptSnapshot(
+            draft_snap = ManuscriptSnapshot(
+                provider="editorial_manager",
+                journal="gastro",
+                journal_name="Gastroenterology",
+                username="alice",
+                category="Incomplete Submissions",
+                manuscript_number="",
+                title="Draft Title",
+                initial_date_submitted="",
+                status_date="2026-01-01",
+                status="Incomplete Submissions",
+                docid="9012",
+            )
+            rd = record_snapshot(data_dir, draft_snap, now=datetime(2026, 1, 1, 8, 0, 0))
+            self.assertEqual(rd.change, "created")
+            self.assertIn("docid_9012_", rd.history_path)
+
+            promoted = ManuscriptSnapshot(
                 provider="editorial_manager",
                 journal="gastro",
                 journal_name="Gastroenterology",
@@ -130,11 +172,15 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                 initial_date_submitted="2026-01-01",
                 status_date="2026-01-02",
                 status="With Editor",
+                docid="9012",
             )
-            r1 = record_snapshot(data_dir, s1, now=datetime(2026, 1, 2, 9, 0, 0))
-            self.assertEqual(r1.change, "created")
+            r1 = record_snapshot(data_dir, promoted, now=datetime(2026, 1, 2, 9, 0, 0))
+            self.assertEqual(r1.change, "updated")
+            self.assertEqual(r1.previous_status, "Incomplete Submissions")
+            self.assertEqual(len(iter_ledger_files(data_dir)), 1)
+            self.assertIn("MS-2026-01_", r1.history_path)
 
-            r2 = record_snapshot(data_dir, s1, now=datetime(2026, 1, 2, 10, 0, 0))
+            r2 = record_snapshot(data_dir, promoted, now=datetime(2026, 1, 2, 10, 0, 0))
             self.assertEqual(r2.change, "unchanged")
 
             s2 = ManuscriptSnapshot(
@@ -148,12 +194,14 @@ class ManuscriptWatchCliTests(unittest.TestCase):
                 initial_date_submitted="2026-01-01",
                 status_date="2026-01-15",
                 status="Under Review",
+                docid="9012",
             )
             r3 = record_snapshot(data_dir, s2, now=datetime(2026, 1, 15, 12, 0, 0))
             self.assertEqual(r3.change, "updated")
             self.assertEqual(r3.previous_status, "With Editor")
             self.assertIn("Revised-Final-Title", r3.history_path)
             self.assertTrue(Path(r3.history_path).exists())
+            self.assertEqual(len(iter_ledger_files(data_dir)), 1)
 
     def test_end_to_end_cli_subcommands_and_exit_codes(self) -> None:
         dummy = DummyProvider()

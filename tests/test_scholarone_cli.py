@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from manuscript_watch_cli import correspondence
-from manuscript_watch_cli.models import TargetAccount, _normalize_journal_slug
+from manuscript_watch_cli.models import ProviderFetchError, TargetAccount, _normalize_journal_slug
 from manuscript_watch_cli.providers.scholarone import (
     BASE_URL,
     parse_queue_table,
@@ -61,6 +61,35 @@ class ScholarOneCliTests(unittest.TestCase):
         self.assertEqual(snap.status, "Reject with transfer")
         self.assertEqual(snap.status_date, "16-Aug-2025")
 
+        broken_submitted = (
+            "<html><body><table id='authorDashboardQueue'>"
+            "<tr id='queue_0'><td data-label='ID'>bjo-2026-400123</td>"
+            "<td data-label='title'>Sugar Study</td>"
+            "<td data-label='status'><span class='pagecontents'>Contact Journal</span></td>"
+            "</tr></table></body></html>"
+        )
+        with self.assertRaises(ProviderFetchError):
+            parse_queue_table(
+                broken_submitted,
+                account=acc,
+                queue_label="Submitted Manuscripts",
+                origin_url=f"{BASE_URL}/bjo",
+            )
+
+        draft_without_status = (
+            "<html><body><table id='authorDashboardQueue'>"
+            "<tr id='queue_0'><td data-label='ID'>Draft</td>"
+            "<td data-label='title'>Draft Study</td>"
+            "</tr></table></body></html>"
+        )
+        draft_rows, _ = parse_queue_table(
+            draft_without_status,
+            account=acc,
+            queue_label="Submitted Manuscripts",
+            origin_url=f"{BASE_URL}/bjo",
+        )
+        self.assertEqual(draft_rows[0][0].status, "Incomplete submission")
+
         letter_html = (
             "<html><body><table><tr><td><b>From:</b></td><td>editorial@example.org</td></tr>"
             "<tr><td><b>Subject:</b></td><td>BJO - Manuscript ID bjo-2026-400123</td></tr>"
@@ -71,7 +100,6 @@ class ScholarOneCliTests(unittest.TestCase):
         assert parsed is not None
         self.assertEqual(parsed["date"], "12-Dec-2026")
         self.assertEqual(parsed["from"], "editorial@example.org")
-
 
     def test_distinct_letter_keys_for_same_subject_and_multi_link_rows(self) -> None:
         from bs4 import BeautifulSoup
@@ -115,7 +143,6 @@ class ScholarOneCliTests(unittest.TestCase):
         self.assertEqual(len(second_poll), 1)
         self.assertIn("Second letter body", second_poll[0]["body"])
 
-        # Same data-option row with multiple distinct links or opaque PARAMS links
         row_soup = BeautifulSoup(
             "<table><tr><td data-option='328316'></td>"
             "<td><a href=\"javascript:popWindow('bjo?PARAMS=xik_a1','email_preview')\">View</a>"

@@ -45,6 +45,36 @@ def _make_row(checked_at: str, snapshot: ManuscriptSnapshot, status: str, status
     }
 
 
+def _candidate_prefixes(stable_id: str, docid: str = "", guid: str = "") -> list[str]:
+    prefixes = [f"{stable_id}_"]
+    if docid.strip():
+        draft_doc = f"docid_{sanitize_token(docid.strip(), max_length=24)}_"
+        if draft_doc not in prefixes:
+            prefixes.append(draft_doc)
+    if guid.strip():
+        draft_guid = f"guid_{sanitize_token(guid.strip(), max_length=24)}_"
+        if draft_guid not in prefixes:
+            prefixes.append(draft_guid)
+    return prefixes
+
+
+def _find_matching_ledger_dir(
+    journal_dir: Path,
+    stable_id: str,
+    *,
+    docid: str = "",
+    guid: str = "",
+) -> Path | None:
+    if not journal_dir.exists():
+        return None
+    children = [child for child in journal_dir.iterdir() if child.is_dir()]
+    for prefix in _candidate_prefixes(stable_id, docid=docid, guid=guid):
+        for child in children:
+            if child.name.startswith(prefix):
+                return child
+    return None
+
+
 def _missing_stage_tail(
     existing: list[dict[str, str]], stages: tuple[tuple[str, str], ...]
 ) -> list[tuple[str, str]]:
@@ -63,21 +93,24 @@ def _missing_stage_tail(
 
 
 def existing_letter_keys_for_snapshot(
-    data_dir: Path | None, username: str, journal: str, stable_id: str
+    data_dir: Path | None,
+    username: str,
+    journal: str,
+    stable_id: str,
+    *,
+    docid: str = "",
+    guid: str = "",
 ) -> set[str]:
     if data_dir is None or not data_dir.exists():
         return set()
     journal_dir = data_dir / sanitize_token(username, 60) / sanitize_token(journal, 40)
-    if not journal_dir.exists():
-        return set()
-    prefix = f"{stable_id}_"
-    for child in journal_dir.iterdir():
-        if child.is_dir() and child.name.startswith(prefix):
-            letters_file = child / "letters.md"
-            if letters_file.exists():
-                return correspondence.saved_letter_keys(
-                    correspondence.load_saved_letters(letters_file)
-                )
+    matched_dir = _find_matching_ledger_dir(journal_dir, stable_id, docid=docid, guid=guid)
+    if matched_dir is not None:
+        letters_file = matched_dir / "letters.md"
+        if letters_file.exists():
+            return correspondence.saved_letter_keys(
+                correspondence.load_saved_letters(letters_file)
+            )
     return set()
 
 
@@ -125,18 +158,21 @@ def record_snapshot(
     target_dir = journal_dir / f"{prefix}{sanitize_token(snapshot.title, 72)}"
     active_dir = target_dir
 
-    if journal_dir.exists():
-        for child in journal_dir.iterdir():
-            if child.is_dir() and child.name.startswith(prefix):
-                if not dry_run and child != target_dir and not target_dir.exists():
-                    try:
-                        child.rename(target_dir)
-                        active_dir = target_dir
-                    except OSError:
-                        active_dir = child
-                else:
-                    active_dir = child
-                break
+    matched_child = _find_matching_ledger_dir(
+        journal_dir,
+        snapshot.stable_id,
+        docid=snapshot.docid,
+        guid=snapshot.guid,
+    )
+    if matched_child is not None:
+        if not dry_run and matched_child != target_dir and not target_dir.exists():
+            try:
+                matched_child.rename(target_dir)
+                active_dir = target_dir
+            except OSError:
+                active_dir = matched_child
+        else:
+            active_dir = matched_child
 
     csv_path = active_dir / "history.csv"
     existing: list[dict[str, str]] = []
@@ -168,10 +204,11 @@ def record_snapshot(
     last = existing[-1]
     prev_status = last.get("Status", "")
     prev_date = last.get("StatusDate", "")
+    prev_ms_number = last.get("ManuscriptNumber", "")
 
     if snapshot.stage_history:
         missing = _missing_stage_tail(existing, snapshot.stage_history)
-        if not missing:
+        if not missing and prev_ms_number == snapshot.manuscript_number:
             letters_path, new_letters = _persist_snapshot_letters(
                 active_dir, snapshot, dry_run=dry_run
             )
@@ -187,7 +224,8 @@ def record_snapshot(
             )
         if not dry_run:
             active_dir.mkdir(parents=True, exist_ok=True)
-            existing.extend(_make_row(checked_at, snapshot, st, dt) for st, dt in missing)
+            rows_to_add = missing or [(snapshot.status, snapshot.status_date)]
+            existing.extend(_make_row(checked_at, snapshot, st, dt) for st, dt in rows_to_add)
             _write_csv(csv_path, existing)
         letters_path, new_letters = _persist_snapshot_letters(
             active_dir, snapshot, dry_run=dry_run
@@ -203,7 +241,11 @@ def record_snapshot(
             new_letters=new_letters,
         )
 
-    if prev_status == snapshot.status and prev_date == snapshot.status_date:
+    if (
+        prev_status == snapshot.status
+        and prev_date == snapshot.status_date
+        and prev_ms_number == snapshot.manuscript_number
+    ):
         letters_path, new_letters = _persist_snapshot_letters(
             active_dir, snapshot, dry_run=dry_run
         )
