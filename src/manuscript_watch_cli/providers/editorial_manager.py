@@ -19,7 +19,12 @@ from manuscript_watch_cli.models import (
     ManuscriptSnapshot,
     ProviderFetchError,
     TargetAccount,
+    install_same_host_redirect_guard,
+    redact_sensitive_text,
+    verify_https_host,
 )
+
+ALLOWED_HOSTS = ("www.editorialmanager.com", "editorialmanager.com")
 
 BASE_URL = "https://www.editorialmanager.com"
 DEFAULT_RETRIES = 3
@@ -57,17 +62,27 @@ def build_full_page_url(url: str) -> str:
     return build_page_url(url, page_number=1)
 
 
-def _extract_hidden_inputs(html: str) -> dict[str, str]:
+def _extract_login_form(html: str, current_url: str, default_action_url: str) -> tuple[str, dict[str, str]]:
     soup = BeautifulSoup(html, "lxml")
     form = soup.find("form", attrs={"name": "loginForm"}) or soup.find("form")
     fields: dict[str, str] = {}
     if not form:
-        return fields
+        return default_action_url, fields
+    method = (form.get("method") or "post").strip().lower()
+    if method == "get":
+        raise ProviderFetchError("Refusing to submit Editorial Manager credentials over HTTP GET.")
+    raw_action = (form.get("action") or "").strip()
+    action_url = urljoin(current_url, raw_action) if raw_action else default_action_url
     for inp in form.find_all("input"):
         name = inp.get("name")
         input_type = (inp.get("type") or "").lower()
         if name and input_type in ("hidden", "text", "password"):
             fields[name] = inp.get("value", "")
+    return action_url, fields
+
+
+def _extract_hidden_inputs(html: str) -> dict[str, str]:
+    _, fields = _extract_login_form(html, BASE_URL, BASE_URL)
     return fields
 
 
@@ -294,16 +309,24 @@ class EditorialManagerProvider:
         for attempt in range(1, retries + 1):
             session = requests.Session()
             session.headers.update(DEFAULT_HEADERS)
+            install_same_host_redirect_guard(session, ALLOWED_HOSTS)
             try:
+                verify_https_host(default_url, ALLOWED_HOSTS, context="bootstrap")
                 session.get(default_url, timeout=timeout)
+                verify_https_host(login_page_url, ALLOWED_HOSTS, context="login page")
                 login_page = session.get(
                     login_page_url,
                     headers={"Referer": default_url},
                     timeout=timeout,
                 )
                 login_page.raise_for_status()
+                verify_https_host(login_page.url, ALLOWED_HOSTS, context="login page response")
 
-                payload = _extract_hidden_inputs(login_page.text)
+                target_action_url, payload = _extract_login_form(
+                    login_page.text, login_page.url, login_action_url
+                )
+                verify_https_host(target_action_url, ALLOWED_HOSTS, context="credential submit")
+                verify_https_host(login_action_url, ALLOWED_HOSTS, context="credential submit")
                 payload["username"] = account.username
                 payload["password"] = account.secret
                 payload["role"] = "author"
@@ -315,6 +338,7 @@ class EditorialManagerProvider:
                     timeout=timeout,
                 )
                 resp.raise_for_status()
+                verify_https_host(resp.url, ALLOWED_HOSTS, context="login response")
                 body = resp.text
 
                 if "acctLockedForm" in body or "AccountLocked" in body:
@@ -347,8 +371,9 @@ class EditorialManagerProvider:
                 if attempt < retries:
                     time.sleep(retry_delay)
 
+        safe_err = redact_sensitive_text(str(last_exc or ""), (account.secret,))
         raise ProviderFetchError(
-            f"[{account.journal_slug}] Network failure after {retries} attempts: {last_exc}"
+            f"[{account.journal_slug}] Network failure after {retries} attempts: {safe_err}"
         )
 
     def verify_auth(self, account: TargetAccount, *, timeout: int = 20) -> None:
@@ -456,6 +481,7 @@ class EditorialManagerProvider:
                     all_items.append(snap)
             return all_items
         except requests.RequestException as exc:
+            safe_err = redact_sensitive_text(str(exc), (account.secret,))
             raise ProviderFetchError(
-                f"[{account.journal_slug}] Network error while reading submissions: {exc}"
+                f"[{account.journal_slug}] Network error while reading submissions: {safe_err}"
             ) from exc

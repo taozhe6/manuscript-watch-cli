@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 from typing import Any
 
-from manuscript_watch_cli.models import ConfigError, TargetAccount
+from manuscript_watch_cli.models import ConfigError, TargetAccount, _normalize_journal_slug
 
 
 def resolve_config_path(explicit: str | None = None) -> Path:
@@ -112,6 +112,7 @@ def load_accounts(
         name = str(entry.get("name") or entry.get("journal_full_name") or journal.upper()).strip()
         provider = str(entry.get("provider") or "editorial_manager").strip().lower().replace("-", "_")
         account_id = str(entry.get("id") or "").strip()
+        include_coauthored = bool(entry.get("include_coauthored", False))
         label = account_id or f"{journal}:{username}"
 
         secret = _resolve_secret(entry, label) if (resolve_secrets and enabled) else str(entry.get("password", ""))
@@ -124,6 +125,7 @@ def load_accounts(
                 provider=provider,
                 account_id=account_id,
                 enabled=enabled,
+                include_coauthored=include_coauthored,
             )
         )
     return accounts
@@ -154,7 +156,11 @@ def save_raw_entries(entries: list[dict[str, Any]], config_path: Path) -> None:
         if item.get("id"):
             lines.append(f"id = {_toml_str(str(item['id']))}")
         lines.append(f"provider = {_toml_str(str(item.get('provider', 'editorial_manager')))}")
-        journal = str(item.get("journal") or item.get("journal_short_name") or "").strip().lower()
+        raw_journal = str(item.get("journal") or item.get("journal_short_name") or "").strip()
+        try:
+            journal = _normalize_journal_slug(raw_journal) if raw_journal else ""
+        except ConfigError:
+            journal = raw_journal.lower()
         name = str(item.get("name") or item.get("journal_full_name") or journal.upper()).strip()
         lines.append(f"journal = {_toml_str(journal)}")
         lines.append(f"name = {_toml_str(name)}")
@@ -166,6 +172,8 @@ def save_raw_entries(entries: list[dict[str, Any]], config_path: Path) -> None:
         else:
             lines.append(f"password = {_toml_str(str(item.get('password', '')))}")
         lines.append(f"enabled = {'true' if item.get('enabled', True) else 'false'}")
+        if item.get("include_coauthored"):
+            lines.append("include_coauthored = true")
         blocks.append("\n".join(lines) + "\n")
 
     _atomic_write_0600(config_path, "\n".join(blocks))

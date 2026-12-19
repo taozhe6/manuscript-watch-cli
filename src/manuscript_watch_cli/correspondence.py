@@ -64,6 +64,36 @@ def html_fragment_to_text(node: Any) -> str:
     return clean_multiline_text(fragment.get_text())
 
 
+def _escape_entry_markers(body: str) -> str:
+    escaped = re.sub(
+        r"&((?:amp;)*lt;!--\s*/?letter-entry\b)",
+        r"&amp;\1",
+        body or "",
+        flags=re.I,
+    )
+    return re.sub(
+        r"<!--(\s*/?letter-entry\b)",
+        r"&lt;!--\1",
+        escaped,
+        flags=re.I,
+    )
+
+
+def _unescape_entry_markers(body: str) -> str:
+    unescaped = re.sub(
+        r"&lt;!--(\s*/?letter-entry\b)",
+        r"<!--\1",
+        body or "",
+        flags=re.I,
+    )
+    return re.sub(
+        r"&amp;((?:amp;)*lt;!--\s*/?letter-entry\b)",
+        r"&\1",
+        unescaped,
+        flags=re.I,
+    )
+
+
 def letter_fingerprint(letter: dict[str, Any]) -> str:
     subject = compact_spaces(str(letter.get("subject", ""))).casefold()
     body = re.sub(r"\s+", " ", str(letter.get("body") or "").strip()).casefold()
@@ -91,7 +121,7 @@ def load_saved_letters(letter_path: str | Path) -> list[dict[str, Any]]:
             idx += 1
         while idx < len(lines) and not lines[idx].strip():
             idx += 1
-        body = "\n".join(lines[idx:]).strip()
+        body = _unescape_entry_markers("\n".join(lines[idx:]).strip())
         letters.append({
             "keys": list(dict.fromkeys(meta.get("keys") or [])),
             "label": meta.get("label", ""),
@@ -112,9 +142,11 @@ def saved_letter_keys(letters: list[dict[str, Any]]) -> set[str]:
 def merge_letters(
     existing: list[dict[str, Any]], fetched: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    existing_by_fp = {
-        letter_fingerprint(item): dict(item, keys=list(item.get("keys", []))) for item in existing
-    }
+    preserved = [dict(item, keys=list(item.get("keys", []))) for item in existing]
+    existing_groups_by_fp: dict[str, list[dict[str, Any]]] = {}
+    for copy_item in preserved:
+        existing_groups_by_fp.setdefault(letter_fingerprint(copy_item), []).append(copy_item)
+
     new_entries: list[dict[str, Any]] = []
     new_by_fp: dict[str, dict[str, Any]] = {}
     touched_existing = False
@@ -126,11 +158,14 @@ def merge_letters(
         incoming_keys = [
             str(k) for k in (raw.get("keys") or ([raw["key"]] if raw.get("key") else [])) if k
         ]
-        if fp in existing_by_fp:
-            target = existing_by_fp[fp]
+        if fp in existing_groups_by_fp:
+            group = existing_groups_by_fp[fp]
+            known_keys = {k for entry in group for k in entry["keys"]}
+            target = group[0]
             for k in incoming_keys:
-                if k not in target["keys"]:
+                if k not in known_keys:
                     target["keys"].append(k)
+                    known_keys.add(k)
                     touched_existing = True
             continue
         if fp in new_by_fp:
@@ -152,7 +187,6 @@ def merge_letters(
         new_by_fp[fp] = entry
         new_entries.append(entry)
 
-    preserved = [existing_by_fp[letter_fingerprint(item)] for item in existing]
     merged = new_entries + preserved
     if not new_entries and not touched_existing:
         return existing, []
@@ -203,7 +237,7 @@ def render_letters_markdown(
         if item.get("recorded_at"):
             lines.append(f"- **本地归档**: {item['recorded_at']}")
         lines.append("")
-        lines.append(str(item.get("body", "")).strip())
+        lines.append(_escape_entry_markers(str(item.get("body", "")).strip()))
         lines.append("<!-- /letter-entry -->")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

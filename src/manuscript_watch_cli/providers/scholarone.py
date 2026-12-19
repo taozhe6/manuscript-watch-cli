@@ -20,6 +20,9 @@ from manuscript_watch_cli.models import (
     ManuscriptSnapshot,
     ProviderFetchError,
     TargetAccount,
+    install_same_host_redirect_guard,
+    redact_sensitive_text,
+    verify_https_host,
 )
 
 BASE_HOST = "mc.manuscriptcentral.com"
@@ -53,10 +56,18 @@ def _site_slug(account: TargetAccount) -> str:
     return slug.removeprefix("s1-")
 
 
-def _extract_form(soup: BeautifulSoup, current_url: str) -> tuple[str, dict[str, str]]:
+def _extract_form(
+    soup: BeautifulSoup,
+    current_url: str,
+    *,
+    forbid_get: bool = False,
+) -> tuple[str, dict[str, str]]:
     form = soup.find("form", id="default_form") or soup.find("form")
     if form is None:
         return current_url, {}
+    method = (form.get("method") or "post").strip().lower()
+    if forbid_get and method == "get":
+        raise ProviderFetchError("Refusing to transmit ScholarOne credentials over HTTP GET.")
     action = urljoin(current_url, form.get("action") or current_url)
     payload: dict[str, str] = {}
     for inp in form.find_all("input"):
@@ -314,21 +325,26 @@ class ScholarOneProvider:
         for attempt in range(1, retries + 1):
             session = requests.Session()
             session.headers.update(DEFAULT_HEADERS)
+            install_same_host_redirect_guard(session, (BASE_HOST,))
             try:
+                verify_https_host(site_url, (BASE_HOST,), context="site bootstrap")
                 r0 = session.get(site_url, timeout=timeout)
                 if r0.status_code == 403 and "just a moment" in r0.text.lower():
                     raise ProviderFetchError(
                         f"[{account.journal_slug}] ScholarOne returned a security challenge (HTTP 403)."
                     )
                 r0.raise_for_status()
+                verify_https_host(r0.url, (BASE_HOST,), context="bootstrap response")
                 soup0 = BeautifulSoup(r0.text, "lxml")
                 if soup0.find("input", attrs={"name": "USERID"}) is None:
                     session.cookies.set("cookieCheck", "1", domain=BASE_HOST, path="/")
                     act0, p0 = _extract_form(soup0, r0.url)
+                    verify_https_host(act0, (BASE_HOST,), context="bootstrap form")
                     p0["JAVASCRIPT_ENABLED"] = "Y"
                     p0["NEXT_PAGE"] = p0.get("NEXT_PAGE") or "LOGIN"
                     r1 = session.post(act0, data=p0, headers={"Referer": r0.url, "Origin": BASE_URL}, timeout=timeout)
                     r1.raise_for_status()
+                    verify_https_host(r1.url, (BASE_HOST,), context="login page")
                 else:
                     r1 = r0
 
@@ -340,7 +356,8 @@ class ScholarOneProvider:
 
                 m_act = re.search(r"var\s+loginAction\s*=\s*'([^']+)'", r1.text)
                 m_home = re.search(r"var\s+homePage\s*=\s*'([^']+)'", r1.text)
-                act1, p1 = _extract_form(soup1, r1.url)
+                act1, p1 = _extract_form(soup1, r1.url, forbid_get=True)
+                verify_https_host(act1, (BASE_HOST,), context="credential submit")
                 p1["USERID"] = account.username
                 p1["PASSWORD"] = account.secret
                 p1["PAGE_LOADED_FLAG"] = "Y"
@@ -351,6 +368,7 @@ class ScholarOneProvider:
 
                 r2 = session.post(act1, data=p1, headers={"Referer": r1.url, "Origin": BASE_URL}, timeout=timeout)
                 r2.raise_for_status()
+                verify_https_host(r2.url, (BASE_HOST,), context="login response")
                 soup2 = BeautifulSoup(r2.text, "lxml")
 
                 bad_input = soup2.find("input", attrs={"name": "LOGIN_BAD_USERNAME_OR_PASSWORD", "value": "Y"})
@@ -386,19 +404,24 @@ class ScholarOneProvider:
                 href = author_a.get("href") or ""
                 if href.lower().startswith("javascript:"):
                     act2, p2 = _extract_form(soup2, r2.url)
+                    verify_https_host(act2, (BASE_HOST,), context="author center navigation")
                     _apply_js_navigation(p2, href)
                     r3 = session.post(act2, data=p2, headers={"Referer": r2.url, "Origin": BASE_URL}, timeout=timeout)
                 else:
-                    r3 = session.get(urljoin(r2.url, href), headers={"Referer": r2.url}, timeout=timeout)
+                    nav_url = urljoin(r2.url, href)
+                    verify_https_host(nav_url, (BASE_HOST,), context="author center navigation")
+                    r3 = session.get(nav_url, headers={"Referer": r2.url}, timeout=timeout)
                 r3.raise_for_status()
+                verify_https_host(r3.url, (BASE_HOST,), context="author center response")
                 return session, r3.url, r3.text
             except requests.RequestException as exc:
                 last_exc = exc
                 if attempt < retries:
                     time.sleep(retry_delay)
 
+        safe_err = redact_sensitive_text(str(last_exc or ""), (account.secret,))
         raise ProviderFetchError(
-            f"[{account.journal_slug}] Network failure after {retries} attempts: {last_exc}"
+            f"[{account.journal_slug}] Network failure after {retries} attempts: {safe_err}"
         )
 
     def verify_auth(self, account: TargetAccount, *, timeout: int = 20) -> None:
@@ -417,11 +440,15 @@ class ScholarOneProvider:
         soup = BeautifulSoup(current_html, "lxml")
         if js_href.lower().startswith("javascript:"):
             act, payload = _extract_form(soup, current_url)
+            verify_https_host(act, (BASE_HOST,), context="queue switch")
             _apply_js_navigation(payload, js_href)
             resp = session.post(act, data=payload, headers={"Referer": current_url, "Origin": BASE_URL}, timeout=timeout)
         else:
-            resp = session.get(urljoin(current_url, js_href), headers={"Referer": current_url}, timeout=timeout)
+            target_url = urljoin(current_url, js_href)
+            verify_https_host(target_url, (BASE_HOST,), context="queue switch")
+            resp = session.get(target_url, headers={"Referer": current_url}, timeout=timeout)
         resp.raise_for_status()
+        verify_https_host(resp.url, (BASE_HOST,), context="queue switch response")
         return resp.url, resp.text
 
     def _read_queue_http(
@@ -500,7 +527,10 @@ class ScholarOneProvider:
                 return ms_norm in snap.manuscript_number.casefold() or ms_norm in snap.title.casefold()
 
             matched_keys = [k for k, (snap, _) in gathered.items() if matches_filter(snap)]
-            if ms_norm and not matched_keys and coauthored:
+            should_poll_coauthored = bool(coauthored) and (
+                account.include_coauthored or (bool(ms_norm) and not matched_keys)
+            )
+            if should_poll_coauthored:
                 for q in coauthored:
                     if q["count"] <= 0:
                         continue
@@ -559,6 +589,7 @@ class ScholarOneProvider:
                 snapshots.append(snap)
             return snapshots
         except requests.RequestException as exc:
+            safe_err = redact_sensitive_text(str(exc), (account.secret,))
             raise ProviderFetchError(
-                f"[{account.journal_slug}] Network error while reading ScholarOne queues: {exc}"
+                f"[{account.journal_slug}] Network error while reading ScholarOne queues: {safe_err}"
             ) from exc

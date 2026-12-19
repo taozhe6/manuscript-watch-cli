@@ -33,6 +33,7 @@ from manuscript_watch_cli.models import (
     ExitCode,
     MWatchError,
     TargetAccount,
+    _normalize_journal_slug,
 )
 from manuscript_watch_cli.providers import get_provider, list_providers
 from manuscript_watch_cli.render import emit_records
@@ -121,12 +122,21 @@ def cmd_account_add(args: argparse.Namespace) -> int:
     doc = load_raw_document(cfg_path)
     entries = list(doc.get("accounts", []))
 
-    provider_name = (args.provider or "editorial_manager").strip().lower().replace("-", "_")
-    provider = get_provider(provider_name)
-
-    journal = (args.journal or _prompt_if_tty("Journal short code (e.g. gastro): ")).strip().lower()
-    if not journal:
+    raw_journal = (args.journal or _prompt_if_tty("Journal short code (e.g. gastro): ")).strip()
+    if not raw_journal:
         raise ConfigError("Journal short code is required (pass --journal).")
+    journal = _normalize_journal_slug(raw_journal)
+
+    raw_provider = (args.provider or "").strip().lower().replace("-", "_")
+    if not raw_provider:
+        if journal.startswith("s1-"):
+            raw_provider = "scholarone"
+        elif journal.startswith("ejp-"):
+            raw_provider = "ejournalpress"
+        else:
+            raw_provider = "editorial_manager"
+    provider = get_provider(raw_provider)
+
     if args.name:
         name = args.name.strip()
     elif not args.journal and sys.stdin.isatty():
@@ -135,6 +145,7 @@ def cmd_account_add(args: argparse.Namespace) -> int:
         name = journal.upper()
     username = (args.username or _prompt_if_tty("Username: ")).strip()
     account_id = (args.id or f"{journal}:{username}").strip()
+    include_coauthored = bool(getattr(args, "include_coauthored", False))
 
     password_env = (args.password_env or "").strip()
     password_cmd = (args.password_cmd or "").strip()
@@ -154,7 +165,11 @@ def cmd_account_add(args: argparse.Namespace) -> int:
         raise ConfigError("Journal code, username, and credential source are required.")
 
     for existing in entries:
-        ex_j = str(existing.get("journal") or existing.get("journal_short_name") or "").strip().lower()
+        raw_ex_j = str(existing.get("journal") or existing.get("journal_short_name") or "").strip()
+        try:
+            ex_j = _normalize_journal_slug(raw_ex_j) if raw_ex_j else ""
+        except ConfigError:
+            ex_j = raw_ex_j.lower()
         ex_u = str(existing.get("username") or "").strip().casefold()
         if ex_j == journal and ex_u == username.casefold():
             raise ConfigError(f"Account already configured: {username} @ {journal}")
@@ -167,6 +182,8 @@ def cmd_account_add(args: argparse.Namespace) -> int:
         "username": username,
         "enabled": True,
     }
+    if include_coauthored:
+        new_entry["include_coauthored"] = True
     if password_env:
         new_entry["password_env"] = password_env
     elif password_cmd:
@@ -185,6 +202,7 @@ def cmd_account_add(args: argparse.Namespace) -> int:
             secret=resolved,
             provider=provider.name,
             account_id=account_id,
+            include_coauthored=include_coauthored,
         )
         _log(f"Verifying {provider.name} login for {journal} ...", quiet=args.quiet)
         provider.verify_auth(candidate, timeout=args.timeout)
@@ -199,24 +217,46 @@ def cmd_account_remove(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(args.config)
     doc = load_raw_document(cfg_path)
     entries = list(doc.get("accounts", []))
-    target = args.target.strip().casefold()
+    raw_target = args.target.strip()
+    target = raw_target.casefold()
+    try:
+        normalized_target_slug = _normalize_journal_slug(raw_target).casefold()
+    except ConfigError:
+        normalized_target_slug = target
 
-    kept = []
-    removed = 0
-    for item in entries:
-        j = str(item.get("journal") or item.get("journal_short_name") or "").strip().lower()
+    exact_id_indices: list[int] = []
+    journal_indices: list[int] = []
+    journal_ids: list[str] = []
+
+    for idx, item in enumerate(entries):
+        raw_j = str(item.get("journal") or item.get("journal_short_name") or "").strip()
+        try:
+            j_slug = _normalize_journal_slug(raw_j) if raw_j else ""
+        except ConfigError:
+            j_slug = raw_j.lower()
         u = str(item.get("username") or "").strip()
-        aid = str(item.get("id") or f"{j}:{u}").strip()
-        if target in (aid.casefold(), j.casefold()):
-            removed += 1
-        else:
-            kept.append(item)
+        aid = str(item.get("id") or f"{j_slug}:{u}").strip()
+        if aid.casefold() == target:
+            exact_id_indices.append(idx)
+        elif j_slug.casefold() in (target, normalized_target_slug):
+            journal_indices.append(idx)
+            journal_ids.append(aid)
 
-    if removed == 0:
+    if exact_id_indices:
+        remove_set = set(exact_id_indices)
+    elif len(journal_indices) > 1:
+        raise ConfigError(
+            f"Multiple accounts match journal {args.target!r} ({', '.join(journal_ids)}); "
+            "specify an exact account ID to remove."
+        )
+    elif len(journal_indices) == 1:
+        remove_set = set(journal_indices)
+    else:
         raise ConfigError(f"No configured account matched {args.target!r}.")
 
+    kept = [item for idx, item in enumerate(entries) if idx not in remove_set]
     save_raw_entries(kept, cfg_path)
-    _log(f"Removed {removed} account(s) from {cfg_path}.", quiet=args.quiet)
+    _log(f"Removed {len(remove_set)} account(s) from {cfg_path}.", quiet=args.quiet)
     return int(ExitCode.OK)
 
 
@@ -266,11 +306,12 @@ def cmd_check(args: argparse.Namespace) -> int:
             if args.changed_only and tr.change == "unchanged":
                 continue
             row = tr.to_dict()
-            row["display_status"] = (
-                f"{tr.previous_status} -> {snap.status}"
-                if tr.change == "updated" and tr.previous_status != snap.status
-                else snap.status
-            )
+            if tr.change == "updated" and tr.previous_status != snap.status:
+                row["display_status"] = f"{tr.previous_status} -> {snap.status}"
+            elif tr.change == "letter_updated":
+                row["display_status"] = f"{snap.status} (+{len(tr.new_letters)} letter)"
+            else:
+                row["display_status"] = snap.status
             all_transitions.append(row)
 
     emit_records(
@@ -288,7 +329,11 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     if worst_code != ExitCode.OK:
         return int(worst_code)
-    has_changes = any(item["change"] in ("created", "updated") for item in all_transitions)
+    has_changes = any(
+        item["change"] in ("created", "updated", "letter_updated")
+        or int(item.get("new_letters_count") or 0) > 0
+        for item in all_transitions
+    )
     if args.exit_code_on_change and has_changes:
         return int(ExitCode.CHANGED)
     return int(ExitCode.OK)
@@ -396,14 +441,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--config", metavar="PATH", help="Path to config.toml.")
-    common.add_argument("--data-dir", metavar="DIR", help="Directory for CSV status ledgers.")
-    common.add_argument("-q", "--quiet", action="store_true", help="Suppress progress messages on stderr.")
+    root_common = argparse.ArgumentParser(add_help=False)
+    root_common.add_argument("--config", metavar="PATH", help="Path to config.toml.")
+    root_common.add_argument("--data-dir", metavar="DIR", help="Directory for CSV status ledgers.")
+    root_common.add_argument("-q", "--quiet", action="store_true", help="Suppress progress messages on stderr.")
+
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument("--config", default=argparse.SUPPRESS, metavar="PATH", help="Path to config.toml.")
+    sub_common.add_argument("--data-dir", default=argparse.SUPPRESS, metavar="DIR", help="Directory for CSV status ledgers.")
+    sub_common.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Suppress progress messages on stderr.",
+    )
 
     parser = argparse.ArgumentParser(
         prog="mwatch",
-        parents=[common],
+        parents=[root_common],
         description="Command-line tracker and local status history ledger for academic manuscript submissions.",
         epilog=(
             "Exit codes:\n"
@@ -419,11 +475,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
-    p_init = sub.add_parser("init", parents=[common], help="Create a starter config.toml (mode 0600).")
+    p_init = sub.add_parser("init", parents=[sub_common], help="Create a starter config.toml (mode 0600).")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config.toml.")
     p_init.set_defaults(handler=cmd_init)
 
-    p_chk = sub.add_parser("check", parents=[common], help="Poll live manuscript statuses and record transitions.")
+    p_chk = sub.add_parser("check", parents=[sub_common], help="Poll live manuscript statuses and record transitions.")
     p_chk.add_argument("targets", nargs="*", help="Optional account IDs, journal codes, or usernames to check.")
     p_chk.add_argument("--journal", "-j", metavar="CODE", help="Filter by journal short code or name.")
     p_chk.add_argument("--manuscript", "-m", metavar="QUERY", help="Filter by manuscript number or title substring.")
@@ -438,46 +494,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--format", "-f", choices=FORMAT_CHOICES, default="table", help="Output format.")
     p_chk.set_defaults(handler=cmd_check)
 
-    p_st = sub.add_parser("status", parents=[common], help="Show latest recorded statuses offline (no network).")
+    p_st = sub.add_parser("status", parents=[sub_common], help="Show latest recorded statuses offline (no network).")
     p_st.add_argument("--journal", "-j", metavar="CODE", help="Filter by journal code or name.")
     p_st.add_argument("--manuscript", "-m", metavar="QUERY", help="Filter by manuscript number or title substring.")
     p_st.add_argument("--format", "-f", choices=FORMAT_CHOICES, default="table", help="Output format.")
     p_st.set_defaults(handler=cmd_status)
 
-    p_hist = sub.add_parser("history", parents=[common], help="Show chronological status transition log offline.")
+    p_hist = sub.add_parser("history", parents=[sub_common], help="Show chronological status transition log offline.")
     p_hist.add_argument("query", nargs="?", default="", help="Optional filter (journal, manuscript ID, or title).")
     p_hist.add_argument("--limit", "-n", type=int, default=50, help="Maximum events to show (default: 50, 0=all).")
     p_hist.add_argument("--format", "-f", choices=FORMAT_CHOICES, default="table", help="Output format.")
     p_hist.set_defaults(handler=cmd_history)
 
-    p_acc = sub.add_parser("account", parents=[common], help="Manage configured journal accounts.")
+    p_acc = sub.add_parser("account", parents=[sub_common], help="Manage configured journal accounts.")
     acc_sub = p_acc.add_subparsers(dest="account_cmd", required=True, metavar="<subcommand>")
 
-    p_acc_ls = acc_sub.add_parser("list", parents=[common], help="List configured accounts (secrets redacted).")
+    p_acc_ls = acc_sub.add_parser("list", parents=[sub_common], help="List configured accounts (secrets redacted).")
     p_acc_ls.add_argument("--format", "-f", choices=FORMAT_CHOICES, default="table", help="Output format.")
     p_acc_ls.set_defaults(handler=cmd_account_list)
 
-    p_acc_add = acc_sub.add_parser("add", parents=[common], help="Verify and add an account to config.toml.")
+    p_acc_add = acc_sub.add_parser("add", parents=[sub_common], help="Verify and add an account to config.toml.")
     p_acc_add.add_argument("--id", help="Custom account identifier.")
-    p_acc_add.add_argument("--provider", default="editorial_manager", help="Provider name (default: editorial_manager).")
-    p_acc_add.add_argument("--journal", "-j", help="Journal short code (e.g. gastro).")
+    p_acc_add.add_argument("--provider", default=None, help="Provider name (auto-inferred from journal URL/slug or editorial_manager).")
+    p_acc_add.add_argument("--journal", "-j", help="Journal short code or portal URL (e.g. gastro).")
     p_acc_add.add_argument("--name", help="Journal display name.")
     p_acc_add.add_argument("--username", "-u", help="Account username.")
     p_acc_add.add_argument("--password-env", help="Read secret from this environment variable instead of storing it.")
     p_acc_add.add_argument("--password-cmd", help="Shell command that prints the secret to stdout (e.g. Keychain/1Password).")
+    p_acc_add.add_argument(
+        "--include-coauthored",
+        action="store_true",
+        help="Also poll ScholarOne co-authored manuscript queues during routine checks.",
+    )
     p_acc_add.add_argument("--no-verify", action="store_true", help="Save without testing live login.")
     p_acc_add.add_argument("--timeout", type=int, default=20, help="Verification timeout in seconds.")
     p_acc_add.set_defaults(handler=cmd_account_add)
 
-    p_acc_rm = acc_sub.add_parser("remove", parents=[common], help="Remove an account by ID or journal code.")
+    p_acc_rm = acc_sub.add_parser("remove", parents=[sub_common], help="Remove an account by ID or journal code.")
     p_acc_rm.add_argument("target", help="Account ID or journal short code.")
     p_acc_rm.set_defaults(handler=cmd_account_remove)
 
-    p_prov = sub.add_parser("providers", parents=[common], help="List registered submission platform providers.")
+    p_prov = sub.add_parser("providers", parents=[sub_common], help="List registered submission platform providers.")
     p_prov.add_argument("--format", "-f", choices=FORMAT_CHOICES, default="table", help="Output format.")
     p_prov.set_defaults(handler=cmd_providers)
 
-    p_doc = sub.add_parser("doctor", parents=[common], help="Inspect config permissions, ledger paths, and connectivity.")
+    p_doc = sub.add_parser("doctor", parents=[sub_common], help="Inspect config permissions, ledger paths, and connectivity.")
     p_doc.add_argument("--live", action="store_true", help="Also verify live authentication for enabled accounts.")
     p_doc.add_argument("--timeout", type=int, default=20, help="HTTP timeout for --live checks.")
     p_doc.add_argument("--format", "-f", choices=("table", "json"), default="table", help="Output format.")

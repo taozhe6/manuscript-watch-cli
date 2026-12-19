@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from manuscript_watch_cli import correspondence
 from manuscript_watch_cli.models import (
+    ConfigError,
     ManuscriptSnapshot,
     TransitionResult,
     sanitize_token,
@@ -75,6 +78,16 @@ def _find_matching_ledger_dir(
     return None
 
 
+def _ensure_within_data_dir(data_dir: Path, candidate: Path) -> Path:
+    root = data_dir.resolve()
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ConfigError(f"Refusing ledger path outside data_dir ({root}): {resolved}") from exc
+    return candidate
+
+
 def _missing_stage_tail(
     existing: list[dict[str, str]], stages: tuple[tuple[str, str], ...]
 ) -> list[tuple[str, str]]:
@@ -89,6 +102,18 @@ def _missing_stage_tail(
     if existing_pairs[-1] in stage_list:
         idx = len(stage_list) - 1 - stage_list[::-1].index(existing_pairs[-1])
         return stage_list[idx + 1 :]
+    pos = 0
+    matched_prefix = 0
+    for pair in stage_list:
+        while pos < len(existing_pairs) and existing_pairs[pos] != pair:
+            pos += 1
+        if pos < len(existing_pairs):
+            matched_prefix += 1
+            pos += 1
+        else:
+            break
+    if matched_prefix > 0:
+        return stage_list[matched_prefix:]
     return stage_list
 
 
@@ -103,9 +128,13 @@ def existing_letter_keys_for_snapshot(
 ) -> set[str]:
     if data_dir is None or not data_dir.exists():
         return set()
-    journal_dir = data_dir / sanitize_token(username, 60) / sanitize_token(journal, 40)
+    journal_dir = _ensure_within_data_dir(
+        data_dir,
+        data_dir / sanitize_token(username, 60) / sanitize_token(journal, 40),
+    )
     matched_dir = _find_matching_ledger_dir(journal_dir, stable_id, docid=docid, guid=guid)
     if matched_dir is not None:
+        _ensure_within_data_dir(data_dir, matched_dir)
         letters_file = matched_dir / "letters.md"
         if letters_file.exists():
             return correspondence.saved_letter_keys(
@@ -149,13 +178,17 @@ def record_snapshot(
     checked_dt = now or datetime.now()
     checked_at = checked_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-    journal_dir = (
+    journal_dir = _ensure_within_data_dir(
+        data_dir,
         data_dir
         / sanitize_token(snapshot.username, 60)
-        / sanitize_token(snapshot.journal, 40)
+        / sanitize_token(snapshot.journal, 40),
     )
     prefix = f"{snapshot.stable_id}_"
-    target_dir = journal_dir / f"{prefix}{sanitize_token(snapshot.title, 72)}"
+    target_dir = _ensure_within_data_dir(
+        data_dir,
+        journal_dir / f"{prefix}{sanitize_token(snapshot.title, 72)}",
+    )
     active_dir = target_dir
 
     matched_child = _find_matching_ledger_dir(
@@ -165,6 +198,7 @@ def record_snapshot(
         guid=snapshot.guid,
     )
     if matched_child is not None:
+        _ensure_within_data_dir(data_dir, matched_child)
         if not dry_run and matched_child != target_dir and not target_dir.exists():
             try:
                 matched_child.rename(target_dir)
@@ -213,7 +247,7 @@ def record_snapshot(
                 active_dir, snapshot, dry_run=dry_run
             )
             return TransitionResult(
-                change="unchanged",
+                change="letter_updated" if new_letters else "unchanged",
                 snapshot=snapshot,
                 previous_status=prev_status,
                 previous_status_date=prev_date,
@@ -250,7 +284,7 @@ def record_snapshot(
             active_dir, snapshot, dry_run=dry_run
         )
         return TransitionResult(
-            change="unchanged",
+            change="letter_updated" if new_letters else "unchanged",
             snapshot=snapshot,
             previous_status=prev_status,
             previous_status_date=prev_date,
@@ -281,11 +315,24 @@ def record_snapshot(
 
 
 def _write_csv(path: Path, rows: list[dict[str, str]]) -> None:
-    with path.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=LEDGER_COLUMNS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({col: row.get(col, "") for col in LEDGER_COLUMNS})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".ledger.", suffix=".tmp.csv", dir=str(path.parent))
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=LEDGER_COLUMNS)
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({col: row.get(col, "") for col in LEDGER_COLUMNS})
+        os.replace(tmp_name, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 def iter_ledger_files(data_dir: Path) -> list[Path]:

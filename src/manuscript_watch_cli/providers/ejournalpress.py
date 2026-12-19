@@ -19,7 +19,10 @@ from manuscript_watch_cli.models import (
     ManuscriptSnapshot,
     ProviderFetchError,
     TargetAccount,
+    install_same_host_redirect_guard,
+    redact_sensitive_text,
     sanitize_token,
+    verify_https_host,
 )
 
 DEFAULT_RETRIES = 3
@@ -367,12 +370,13 @@ class EJournalPressProvider:
         for attempt in range(1, retries + 1):
             session = requests.Session()
             session.headers.update(DEFAULT_HEADERS)
+            install_same_host_redirect_guard(session, (expected_host,))
             try:
+                verify_https_host(home_url, (expected_host,), context="home page")
                 landing = session.get(home_url, timeout=timeout)
                 _check_challenge_or_rejection(landing.text, landing.status_code, ejp_id)
                 landing.raise_for_status()
-                if (urlsplit(landing.url).hostname or "").lower() != expected_host:
-                    raise ProviderFetchError(f"[{ejp_id}] Redirected outside configured journal domain.")
+                verify_https_host(landing.url, (expected_host,), context="home response")
 
                 soup = BeautifulSoup(landing.text, "lxml")
                 if _has_author_home(soup):
@@ -402,16 +406,17 @@ class EJournalPressProvider:
                 payload[login_field] = account.username
                 payload[pw_field] = account.secret
                 action_url = urljoin(landing.url, form.get("action") or main_url)
-                method = (form.get("method") or "post").lower()
+                method = (form.get("method") or "post").strip().lower()
                 if method == "get":
-                    resp = session.get(action_url, params=payload, headers={"Referer": landing.url}, timeout=timeout)
-                else:
-                    resp = session.post(action_url, data=payload, headers={"Referer": landing.url}, timeout=timeout)
+                    raise ProviderFetchError(
+                        f"[{ejp_id}] Refusing to transmit eJournalPress credentials over HTTP GET."
+                    )
+                verify_https_host(action_url, (expected_host,), context="credential submit")
+                resp = session.post(action_url, data=payload, headers={"Referer": landing.url}, timeout=timeout)
 
                 _check_challenge_or_rejection(resp.text, resp.status_code, ejp_id)
                 resp.raise_for_status()
-                if (urlsplit(resp.url).hostname or "").lower() != expected_host:
-                    raise ProviderFetchError(f"[{ejp_id}] Login redirected outside configured journal domain.")
+                verify_https_host(resp.url, (expected_host,), context="login response")
 
                 post_soup = BeautifulSoup(resp.text, "lxml")
                 if post_soup.select_one('input[name="password"], input[type="password"]'):
@@ -431,7 +436,8 @@ class EJournalPressProvider:
                 if attempt < retries:
                     time.sleep(retry_delay)
 
-        raise ProviderFetchError(f"[{ejp_id}] Network failure after {retries} attempts: {last_exc}")
+        safe_err = redact_sensitive_text(str(last_exc or ""), (account.secret,))
+        raise ProviderFetchError(f"[{ejp_id}] Network failure after {retries} attempts: {safe_err}")
 
     def _get_entry_page(
         self,
@@ -444,13 +450,11 @@ class EJournalPressProvider:
         if not entry["href"]:
             raise ProviderFetchError(f"[{ejp_id}] EJP_INCOMPLETE: Entry link missing href.")
         destination = urljoin(entry["origin"], entry["href"])
-        if (urlsplit(destination).hostname or "").lower() != expected_host:
-            raise ProviderFetchError(f"[{ejp_id}] EJP_INCOMPLETE: Manuscript link left journal domain.")
+        verify_https_host(destination, (expected_host,), context="manuscript entry")
         resp = session.get(destination, headers={"Referer": entry["origin"]}, timeout=timeout)
         _check_challenge_or_rejection(resp.text, resp.status_code, ejp_id)
         resp.raise_for_status()
-        if (urlsplit(resp.url).hostname or "").lower() != expected_host:
-            raise ProviderFetchError(f"[{ejp_id}] EJP_INCOMPLETE: Entry redirected outside journal domain.")
+        verify_https_host(resp.url, (expected_host,), context="manuscript entry response")
         return resp.url, resp.text
 
     def _history_from_entry(
@@ -666,6 +670,7 @@ class EJournalPressProvider:
                 for row in observed.values()
             ]
         except requests.RequestException as exc:
+            safe_err = redact_sensitive_text(str(exc), (account.secret,))
             raise ProviderFetchError(
-                f"[{ejp_id}] Network error while reading eJournalPress submissions: {exc}"
+                f"[{ejp_id}] Network error while reading eJournalPress submissions: {safe_err}"
             ) from exc

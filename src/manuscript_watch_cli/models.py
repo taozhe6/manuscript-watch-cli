@@ -39,7 +39,62 @@ class ProviderFetchError(MWatchError):
 def sanitize_token(text: str, max_length: int = 80) -> str:
     cleaned = re.sub(r'[\\/*?:"<>|]', "", text)
     cleaned = re.sub(r"\s+", "-", cleaned.strip())
-    return cleaned[:max_length] or "untitled"
+    trimmed = cleaned[:max_length].strip()
+    if not trimmed or set(trimmed) == {"."}:
+        return "untitled"
+    return trimmed
+
+
+def redact_sensitive_text(message: str, secrets: tuple[str, ...] | list[str] = ()) -> str:
+    redacted = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[REDACTED]", message or "")
+    for secret in secrets:
+        if secret and len(secret) >= 3:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
+def verify_https_host(
+    url: str,
+    allowed_hosts: set[str] | tuple[str, ...] | list[str],
+    *,
+    context: str = "request",
+) -> None:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    allowed = {h.lower() for h in allowed_hosts if h}
+    if (
+        parsed.scheme.lower() != "https"
+        or not host
+        or host not in allowed
+        or parsed.username
+        or parsed.password
+    ):
+        raise ProviderFetchError(
+            f"Refusing {context} to untrusted or non-HTTPS endpoint "
+            f"({parsed.scheme or 'missing'}://{host or 'unknown'})."
+        )
+
+
+def install_same_host_redirect_guard(
+    session: Any,
+    allowed_hosts: set[str] | tuple[str, ...] | list[str],
+) -> None:
+    from urllib.parse import urljoin
+
+    allowed = tuple(dict.fromkeys(h.lower() for h in allowed_hosts if h))
+
+    def _guard_response(resp: Any, *args: Any, **kwargs: Any) -> None:
+        if getattr(resp, "url", ""):
+            verify_https_host(resp.url, allowed, context="response")
+        headers = getattr(resp, "headers", None) or {}
+        location = headers.get("Location") or headers.get("location")
+        if getattr(resp, "is_redirect", False) and location:
+            target_url = urljoin(resp.url, location)
+            verify_https_host(target_url, allowed, context="redirect")
+
+    hooks = getattr(session, "hooks", None)
+    if isinstance(hooks, dict):
+        hooks.setdefault("response", []).append(_guard_response)
 
 
 def _normalize_journal_slug(raw: str) -> str:
@@ -83,6 +138,7 @@ class TargetAccount:
     provider: str = "editorial_manager"
     account_id: str = ""
     enabled: bool = True
+    include_coauthored: bool = False
 
     @property
     def journal_slug(self) -> str:
@@ -100,6 +156,7 @@ class TargetAccount:
             "name": self.name,
             "username": self.username,
             "enabled": self.enabled,
+            "include_coauthored": self.include_coauthored,
         }
 
 
