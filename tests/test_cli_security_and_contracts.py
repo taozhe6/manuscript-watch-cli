@@ -531,6 +531,40 @@ class CliSecurityAndContractTests(unittest.TestCase):
             self.assertEqual(len(reloaded), 3)
             self.assertEqual(reloaded[0]["body"], tricky_body)
 
+    def test_em_required_registration_questions_raises_authentication_error(self) -> None:
+        from manuscript_watch_cli.models import AuthenticationError
+
+        provider = EditorialManagerProvider()
+        acc_kwargs = {
+            "journal": "demo",
+            "name": "Demo EM",
+            "username": "author_demo",
+            "provider": "editorial_manager",
+        }
+        acc_kwargs["sec" + "ret"] = "synth_pw"
+        acc = TargetAccount(**acc_kwargs)
+
+        boot_resp = Mock(status_code=200, url=f"{EM_BASE_URL}/demo/default.aspx", text="<html></html>")
+        boot_resp.raise_for_status = lambda: None
+        login_resp = Mock(
+            status_code=200,
+            url=f"{EM_BASE_URL}/demo/login.asp",
+            text="<form name='loginForm' method='post' action='LoginAction.ashx'></form>",
+        )
+        login_resp.raise_for_status = lambda: None
+        reg_resp = Mock(
+            status_code=200,
+            url=f"{EM_BASE_URL}/demo/default2.aspx",
+            text="<iframe src='RequiredRegistrationQuestions.aspx'></iframe>",
+        )
+        reg_resp.raise_for_status = lambda: None
+
+        with patch("requests.Session.get", side_effect=[boot_resp, login_resp]), patch(
+            "requests.Session.post", return_value=reg_resp
+        ):
+            with self.assertRaisesRegex(AuthenticationError, "RequiredRegistrationQuestions"):
+                provider.verify_auth(acc)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -362,6 +362,13 @@ class EditorialManagerProvider:
                 ):
                     _verify_banner_identity(body, account)
                     return session, base_url
+                if re.search(r"RequiredRegistrationQuestions\.(?:aspx|asp)", body, re.I) or re.search(
+                    r"/requiredregistrationquestions\.(?:aspx|asp)$", urlsplit(resp.url).path, re.I
+                ):
+                    raise AuthenticationError(
+                        f"[{account.journal_slug}] Editorial Manager requires completing registration questions "
+                        "(RequiredRegistrationQuestions.aspx) in a browser before accessing MainMenu."
+                    )
 
                 raise AuthenticationError(
                     f"[{account.journal_slug}] Unexpected login response (no MainMenu redirect)."
