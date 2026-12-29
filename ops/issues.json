@@ -71,27 +71,37 @@
     [
       "status:triage",
       "EDEDED",
-      "待分诊：刚记入未查根因；仅做只读取证与方案草拟"
+      "待分诊：刚记入未查根因；schedule 仅做只读取证与方案草拟"
     ],
     [
       "status:needs-decision",
       "FBCA04",
-      "待拍板：含 D1/D2 方案分岔等人工裁决；schedule 跳过编码"
+      "待拍板：含方案分岔等人工裁决；schedule 跳过编码仅汇总提醒"
     ],
     [
       "status:ready",
-      "0E8A16",
-      "可开工：方案已定或根因明确；schedule 按 P0->P3 自动领单"
+      "008672",
+      "可开工：绿灯门禁，根因与方案已定；schedule 按 P0->P3 自动领单"
     ],
     [
       "status:in-progress",
-      "BFDADC",
-      "处理中：已由当前会话或定时 Agent 认领执行"
+      "1D76DB",
+      "进行中：互斥锁，已有活跃分支或开放 PR；schedule 跳过防撞车"
+    ],
+    [
+      "status:observing",
+      "5319E7",
+      "观察中：非确定性运行态修复已合入主干；满 72h 零新增告警自动关单"
+    ],
+    [
+      "status:pending-signoff",
+      "C5DEF5",
+      "待签收：UI/UX 或真机切流已合入主干；禁止自动关单，待本人实机体验签收"
     ],
     [
       "status:blocked",
-      "B60205",
-      "外部阻塞：受上游依赖、外部权限或前置工单卡住"
+      "D93F0B",
+      "外部挂起：等上游修复发版或线上低频自然触发；schedule 仅巡检解锁条件"
     ]
   ]
 }

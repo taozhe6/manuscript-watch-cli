@@ -12,14 +12,14 @@ HUB_SCRIPTS = REAL_HOME / "Projects/.agents/skills/code-review/scripts"
 if HUB_SCRIPTS.is_dir() and str(HUB_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(HUB_SCRIPTS))
 try:
-    import issue_compose as _ic, issue_tx as _itx
+    import issue_burnin as _ib, issue_compose as _ic, issue_tx as _itx
 except ImportError:
-    _ic, _itx = None, None
+    _ib, _ic, _itx = None, None, None
 OPS_DIR = Path(__file__).resolve().parent; REPO_ROOT, CFG = OPS_DIR.parent, json.loads((OPS_DIR / "issues.json").read_text(encoding="utf-8"))
 REPO, AREAS, IDEA_CFG, LABEL_SPECS = str(CFG["repo"]), tuple(CFG["areas"]), dict(CFG.get("idea") or {}), tuple(tuple(x) for x in CFG.get("label_specs", ()))
-PRIORITIES, TYPES, STATUSES = ("P0", "P1", "P2", "P3"), ("type:bug", "type:feature", "type:improvement", "type:task"), ("status:ready", "status:in-progress", "status:triage", "status:needs-decision", "status:blocked")
+PRIORITIES, TYPES, STATUSES = ("P0", "P1", "P2", "P3"), ("type:bug", "type:feature", "type:improvement", "type:task"), ("status:ready", "status:in-progress", "status:triage", "status:needs-decision", "status:observing", "status:pending-signoff", "status:blocked")
 PRIORITY_RANK, STALE_LOCK_HOURS = {name: idx for idx, name in enumerate(PRIORITIES)}, 24.0
-SECTIONS = (("status:ready", "READY 可即刻领单 (schedule 绿灯)"), ("status:in-progress", "IN-PROGRESS 开发中互斥锁"), ("status:triage", "TRIAGE 待分诊取证"), ("status:needs-decision", "DECISION 待拍板分岔"), ("status:blocked", "BLOCKED 外部挂起与实机留证"))
+SECTIONS = (("status:ready", "READY 可即刻领单 (schedule 绿灯)"), ("status:in-progress", "IN-PROGRESS 开发中互斥锁"), ("status:triage", "TRIAGE 待分诊取证"), ("status:needs-decision", "DECISION 待拍板分岔"), ("status:observing", "OBSERVING 运行态 72h 实机观察 (到期自动收口)"), ("status:pending-signoff", "PENDING-SIGNOFF 待人工 UI/UX 或真机签收"), ("status:blocked", "BLOCKED 外部上游挂起与自然窗口取证"))
 DECISION_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(\*\*D\d+\b[^*\n]*\*\*|D\d+\b[^:：\n]*)(.*)$")
 UPSTREAM_RE = re.compile(r"(?:https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)|(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+))")
 UPSTREAM_SECTION_RE = re.compile(r"(?ms)^#{2,3}\s*(?:上游依赖|阻塞依赖|外部依赖|Upstream(?:\s+Dependencies)?|Blocked\s+By)\s*\n(.*?)(?=^#{2,3}\s|\Z)", re.I)
@@ -179,9 +179,10 @@ def cmd_patrol(args: argparse.Namespace) -> None:
     issues = fetch_open_issues()
     for i in issues:
         sync_single_form_issue(i, args.apply)
-        if _ic is not None and has_label(i, "type:bug") and not has_label(i, "status:triage") and not _ic.has_runtime_evidence(i["body"], i["number"]):
+        if _ic is not None and has_label(i, "type:bug") and not any(has_label(i, s) for s in ("status:triage", "status:observing", "status:pending-signoff")) and not _ic.has_runtime_evidence(i["body"], i["number"]):
             print(f"Pending Evidence #{i['number']}: 待补实机日志或 `python3 ops/issues.py attach {i['number']} <文件>` ({i['title']})")
     check_stale_locks(issues, args.apply)
+    if _ib is not None: _ib.patrol_repo_observing(REPO, issues, run_gh, apply_changes=args.apply, hours=getattr(args, "burnin_hours", 72.0))
     for i in [x for x in issues if has_label(x, "status:blocked")]: check_blocked_issue(i, args.apply)
 def cmd_set(args: argparse.Namespace) -> None:
     fs = normalize_prefixed(args.status, "status", STATUSES) if args.status else ""
@@ -219,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     dc = sub.add_parser("decide", help="写入拍板评论并切换门禁状态"); dc.add_argument("number", type=int); dc.add_argument("--comment", required=True); dc.add_argument("--status", default="ready"); dc.add_argument("--static-only", action="store_true"); dc.set_defaults(func=cmd_decide)
     id_p = sub.add_parser("idea", help="1 秒快速写入单句闪念入池"); id_p.add_argument("text"); id_p.add_argument("--area", default=""); id_p.add_argument("--priority", default="P3", choices=PRIORITIES); id_p.set_defaults(func=cmd_idea)
     nx = sub.add_parser("next", help="读取或原子认领最高优先级 status:ready 工单"); nx.add_argument("--claim", action="store_true"); nx.add_argument("--max-priority", default="P3", choices=PRIORITIES); nx.set_defaults(func=cmd_next)
-    pt = sub.add_parser("patrol", help="表单同步、死锁回收、缺证提示与上游解锁巡检"); pt.add_argument("--apply", action="store_true"); pt.set_defaults(func=cmd_patrol)
+    pt = sub.add_parser("patrol", help="表单同步、死锁回收、缺证提示、72h观察期收口与上游解锁巡检"); pt.add_argument("--apply", action="store_true"); pt.add_argument("--burnin-hours", type=float, default=72.0); pt.set_defaults(func=cmd_patrol)
     st = sub.add_parser("set", help="原子更新工单四维标签"); st.add_argument("number", type=int); st.add_argument("--priority", default="", choices=("", *PRIORITIES)); st.add_argument("--type", default=""); st.add_argument("--status", default=""); st.add_argument("--area", default=""); st.add_argument("--static-only", action="store_true"); st.set_defaults(func=cmd_set)
     cr = sub.add_parser("create", help="自动套壳、推断四维标签并执行 CP1-CP4 建单留证事务"); cr.add_argument("--spec", default=""); cr.add_argument("--title", default=""); cr.add_argument("--priority", default="", choices=("", *PRIORITIES)); cr.add_argument("--type", default=""); cr.add_argument("--area", default=""); cr.add_argument("--status", default="")
     for flg in ("--body", "--body-file", "--note", "--note-file", "--plan", "--plan-file", "--files"): cr.add_argument(flg, default="")
